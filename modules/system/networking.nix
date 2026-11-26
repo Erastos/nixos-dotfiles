@@ -14,6 +14,8 @@ in {
       networking.networkmanager.enable = true;
       services.openssh.enable          = true;
       services.tailscale.enable        = true;
+      services.netbird.enable          = true;
+      services.netbird.ui.enable       = true;
     }
     (lib.mkIf cfg.firewall.http.enable { 
       networking.firewall.allowedTCPPortRanges = [{ from = 8000; to = 8010; }];  
