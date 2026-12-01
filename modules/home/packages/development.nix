@@ -49,6 +49,7 @@ in
       typescript-language-server
       vscode-langservers-extracted
       eslint_d
+      beam28Packages.elixir-ls
     ];
   };
 }
