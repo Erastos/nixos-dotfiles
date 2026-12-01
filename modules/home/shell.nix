@@ -61,6 +61,20 @@ in
         k = "kubectl";
         open = "xdg-open";
 
+        # Git
+        g       = "git";
+        gs      = "git status";
+        ga      = "git add";
+        gc      = "git commit";
+        gd      = "git diff";
+        gds     = "git diff --staged";
+        gb      = "git branch";
+        gsw     = "git switch";
+        glog    = "git log --oneline --graph --decorate";
+        gf      = "git fetch";
+        gl      = "git pull";
+        gp      = "git push";
+
         # fzf — file & text
         fe      = "fzf --preview 'bat --color=always {}' | xargs -r nvim";
         fman    = "man -k . | fzf --prompt='Man> ' | awk '{print $1}' | xargs -r man";

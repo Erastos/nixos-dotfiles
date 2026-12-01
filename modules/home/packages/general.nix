@@ -33,6 +33,7 @@
     p7zip
     eza
     bat
+    glow
     android-file-transfer
     lxappearance
     cool-retro-term
