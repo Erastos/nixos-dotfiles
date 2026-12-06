@@ -2,6 +2,56 @@
 
 let
   cfg = config.netscape.home.editors;
+
+  tmuxPalette = {
+    catppuccin-mocha = {
+      base = "#181825";
+      surface = "#313244";
+      text = "#cdd6f4";
+      muted = "#a6adc8";
+      accent = "#b4befe";
+      prefix = "#f9e2af";
+      onAccent = "#11111b";
+    };
+    catppuccin-macchiato = {
+      base = "#1e2030";
+      surface = "#363a4f";
+      text = "#cad3f5";
+      muted = "#a5adcb";
+      accent = "#b7bdf8";
+      prefix = "#eed49f";
+      onAccent = "#181926";
+    };
+    catppuccin-frappe = {
+      base = "#292c3c";
+      surface = "#414559";
+      text = "#c6d0f5";
+      muted = "#a5adce";
+      accent = "#babbf1";
+      prefix = "#e5c890";
+      onAccent = "#232634";
+    };
+    catppuccin-latte = {
+      base = "#e6e9ef";
+      surface = "#ccd0da";
+      text = "#4c4f69";
+      muted = "#5c5f77";
+      accent = "#8839ef";
+      prefix = "#d20f39";
+      onAccent = "#ffffff";
+    };
+    dracula = {
+      base = "#282a36";
+      surface = "#44475a";
+      text = "#f8f8f2";
+      muted = "#bfc6df";
+      accent = "#bd93f9";
+      prefix = "#f1fa8c";
+      onAccent = "#282a36";
+    };
+  }.${cfg.tmuxTheme};
+
+  tmuxWindowLabel = " #I #{=/20/…:window_name}#{?window_zoomed_flag, Z,} ";
 in
 {
   options.netscape.home.editors = {
@@ -13,7 +63,7 @@ in
     tmuxTheme = lib.mkOption {
       type = lib.types.enum [ "catppuccin-mocha" "catppuccin-macchiato" "catppuccin-frappe" "catppuccin-latte" "dracula" ];
       default = "catppuccin-mocha";
-      description = "Tmux color theme";
+      description = "Color palette for the tmux status bar and interface.";
     };
   };
 
@@ -47,10 +97,6 @@ in
       prefix = "C-a";
       keyMode = "emacs";
       historyLimit = 10000;
-      plugins = with pkgs.tmuxPlugins; [
-        catppuccin
-        dracula
-      ];
       extraConfig = ''
         # Terminal color support
         set -g default-terminal "tmux-256color"
@@ -61,19 +107,6 @@ in
 
         # Mouse support
         set -g mouse on
-
-        # Theme selection
-        ${if cfg.tmuxTheme == "catppuccin-mocha" then ''
-          run ${pkgs.tmuxPlugins.catppuccin}/share/tmux-plugins/catppuccin/catppuccin-mocha.tmux
-        '' else if cfg.tmuxTheme == "catppuccin-macchiato" then ''
-          run ${pkgs.tmuxPlugins.catppuccin}/share/tmux-plugins/catppuccin/catppuccin-macchiato.tmux
-        '' else if cfg.tmuxTheme == "catppuccin-frappe" then ''
-          run ${pkgs.tmuxPlugins.catppuccin}/share/tmux-plugins/catppuccin/catppuccin-frappe.tmux
-        '' else if cfg.tmuxTheme == "catppuccin-latte" then ''
-          run ${pkgs.tmuxPlugins.catppuccin}/share/tmux-plugins/catppuccin/catppuccin-latte.tmux
-        '' else if cfg.tmuxTheme == "dracula" then ''
-          run ${pkgs.tmuxPlugins.dracula}/share/tmux-plugins/dracula/dracula.tmux
-        '' else ""}
 
         # Reload configuration
         bind R source-file ~/.config/tmux/tmux.conf \; display-message "Config reloaded!"
@@ -119,20 +152,32 @@ in
         bind f display-popup -E "zsh -i -c tms"
         bind g display-popup -E "zsh -i -c fs"
 
-        # Status bar configuration
+        # Status bar: session and windows on the left, Git and clock on the right
         set -g status-position bottom
         set -g status-justify left
-        set -g status-left-length 200
-        set -g status-right-length 200
-        set -g status-left "[#S]  "
-
-        # Window title shows running command, auto-renames
-        set -g window-status-format " #I:#W "
-        set -g window-status-current-format " #I:#W* "
+        set -g status-interval 5
+        set -g status-style "bg=${tmuxPalette.base},fg=${tmuxPalette.text}"
+        set -g status-left-length 24
+        set -g status-right-length 52
+        set -g status-left '#[fg=${tmuxPalette.text},bg=${tmuxPalette.surface},bold]#{?client_prefix,#[fg=${tmuxPalette.onAccent}]#[bg=${tmuxPalette.prefix}],} #{=/18/…:session_name} #[default] '
+        set -g window-status-separator " "
+        set -g window-status-style "fg=${tmuxPalette.muted}"
+        set -g window-status-current-style "fg=${tmuxPalette.onAccent},bg=${tmuxPalette.accent},bold"
+        set -g window-status-format '${tmuxWindowLabel}'
+        set -g window-status-current-format '${tmuxWindowLabel}'
         setw -g automatic-rename on
+        set -g status-right '#[fg=${tmuxPalette.accent}]#(git -C #{q:pane_current_path} branch --show-current 2>/dev/null | sed -E "s/^(.{24}).+/\1…/;s/^/ git:/;s/$/ /")#[fg=${tmuxPalette.muted}] %a %b %d #[fg=${tmuxPalette.text},bg=${tmuxPalette.surface},bold] %H:%M '
 
-        # Display git branch and status in right side
-        set -g status-right "#(cd #{pane_current_path} && git rev-parse --abbrev-ref HEAD 2>/dev/null || echo \'\') | %H:%M | %a %b %d"
+        # Pane borders, messages, and transient UI
+        set -g pane-border-style "fg=${tmuxPalette.surface}"
+        set -g pane-active-border-style "fg=${tmuxPalette.accent}"
+        set -g message-style "fg=${tmuxPalette.text},bg=${tmuxPalette.surface}"
+        set -g message-command-style "fg=${tmuxPalette.text},bg=${tmuxPalette.surface}"
+        set -g mode-style "fg=${tmuxPalette.onAccent},bg=${tmuxPalette.accent},bold"
+        set -g menu-selected-style "fg=${tmuxPalette.onAccent},bg=${tmuxPalette.accent},bold"
+        set -g clock-mode-colour "${tmuxPalette.accent}"
+        set -g popup-style "fg=${tmuxPalette.text},bg=${tmuxPalette.base}"
+        set -g popup-border-style "fg=${tmuxPalette.surface}"
       '';
     };
   };

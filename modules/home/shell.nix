@@ -1,4 +1,4 @@
-{ config, lib, osConfig, ... }:
+{ config, lib, osConfig, pkgs, ... }:
 
 let
   cfg = config.netscape.home.shell;
@@ -7,7 +7,7 @@ let
 in
 {
   options.netscape.home.shell = {
-    enable = lib.mkEnableOption "Zsh shell configuration" // { default = true; };
+    enable = lib.mkEnableOption "Shell configuration (Zsh and Nushell)" // { default = true; };
   };
 
   config = lib.mkIf cfg.enable {
@@ -39,6 +39,12 @@ in
       fileWidgetOptions = [ "--preview 'bat --color=always --line-range :200 {}'" ];
       changeDirWidgetCommand = "fd --type d --hidden --follow --exclude .git";
       changeDirWidgetOptions = [ "--preview 'eza --tree --color=always {} | head -100'" ];
+    };
+
+    programs.nushell = {
+      enable = true;
+      package = pkgs.unstable.nushell;
+      loadSessionVariables = true;
     };
 
     programs.zsh = {
