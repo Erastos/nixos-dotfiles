@@ -20,6 +20,15 @@ in {
       # Keep NetBird available for manual starts without pulling it in at boot.
       systemd.services.netbird.wantedBy = lib.mkForce [ ];
     }
+    (lib.mkIf (config.networking.networkmanager.dns == "dnsmasq") {
+      # Keep local zones (including .htb) reachable when Tailscale registers
+      # itself as the system resolver. Forward tailnet zones to MagicDNS.
+      networking.resolvconf.useLocalResolver = true;
+      environment.etc."NetworkManager/dnsmasq.d/tailscale.conf".text = ''
+        server=/netsca.pe/100.100.100.100
+        server=/ts.net/100.100.100.100
+      '';
+    })
     (lib.mkIf cfg.firewall.http.enable { 
       networking.firewall.allowedTCPPortRanges = [{ from = 8000; to = 8010; }];  
       networking.firewall.allowedTCPPorts = [ 80 443 ]; 

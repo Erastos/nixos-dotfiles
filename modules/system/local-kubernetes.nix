@@ -1,5 +1,4 @@
 # Host-only DNS routing, public CA trust, and a fixed Kind Docker bridge.
-# Keep Tailscale accept-dns enabled; update these split domains if tailnet DNS changes.
 { config, lib, pkgs, ... }:
 let
   cfg = config.netscape.system.local-kubernetes;
@@ -32,11 +31,9 @@ in
       }
     ];
 
-    networking.resolvconf.useLocalResolver = true;
+    networking.networkmanager.dns = "dnsmasq";
 
     environment.etc."NetworkManager/dnsmasq.d/kubernetes-start.conf".text = ''
-      server=/netsca.pe/100.100.100.100
-      server=/ts.net/100.100.100.100
       server=/cluster.test/127.0.0.1#53535
     '';
 
