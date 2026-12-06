@@ -16,6 +16,9 @@ in {
       services.tailscale.enable        = true;
       services.netbird.enable          = true;
       services.netbird.ui.enable       = true;
+
+      # Keep NetBird available for manual starts without pulling it in at boot.
+      systemd.services.netbird.wantedBy = lib.mkForce [ ];
     }
     (lib.mkIf cfg.firewall.http.enable { 
       networking.firewall.allowedTCPPortRanges = [{ from = 8000; to = 8010; }];  

@@ -66,7 +66,7 @@ in
           nmap unstable.netexec unstable.bloodhound-ce gobuster unstable.seclists
           netcat-openbsd responder hashcat
           unstable.metasploit wireshark tcpdump
-          python3Packages.impacket bloodhound binwalk xxd curl
+          python3Packages.impacket binwalk xxd curl
         ];
       })
     ];

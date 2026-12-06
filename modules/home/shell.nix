@@ -2,6 +2,8 @@
 
 let
   cfg = config.netscape.home.shell;
+  devFlake = "${config.home.homeDirectory}/nixos-dotfiles";
+  devOfflineLink = "\${XDG_STATE_HOME:-$HOME/.local/state}/nixos-dotfiles/devshell-offline";
 in
 {
   options.netscape.home.shell = {
@@ -110,10 +112,36 @@ in
 
         # Dev shell launcher — hides nix develop --no-pure-eval
         dev() {
-          local shell="''${1:?Usage: dev <shell-name>}"
+          local shell="''${1:?Usage: dev <shell-name> [args...] | dev unpin}"
           shift
-          nix develop --no-pure-eval "/home/netscape/nixos-dotfiles#''${shell}" "$@"
+          if [[ $shell == unpin ]]; then
+            if (( $# )); then
+              print -u2 'Usage: dev unpin'
+              return 2
+            fi
+            local pin="${devOfflineLink}"
+            if [[ -e $pin && ! -L $pin ]]; then
+              print -u2 "Refusing to remove non-symlink: $pin"
+              return 1
+            fi
+            [[ ! -L $pin ]] || unlink -- "$pin"
+            return
+          fi
+          nix develop --no-pure-eval "${devFlake}#''${shell}" "$@"
         }
+
+        # Online: dev-prefetch (repeat after shell or lock changes). Offline: dev go --offline
+        # Pins Nix tools and flake sources, not packages fetched by npm, Cargo, Maven or pip.
+        # Release the cache for future garbage collection: dev unpin
+        dev-prefetch() (
+          if (( $# )); then
+            print -u2 'Usage: dev-prefetch'
+            return 2
+          fi
+          local pin="${devOfflineLink}"
+          mkdir -p -- "''${pin:h}" && cd -- "${devFlake}" &&
+            nix build --no-pure-eval --no-update-lock-file --out-link "$pin" '.#devshell-offline'
+        )
 
         # fzf cd — fuzzy jump to any directory
         fcd() {
