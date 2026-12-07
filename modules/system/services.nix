@@ -5,43 +5,18 @@ let
 
   scantpaper = pkgs.scantpaper.overridePythonAttrs (old: {
     postPatch = (old.postPatch or "") + ''
-      # Pillow 13 no longer converts 32-bit integer images implicitly when
-      # writing PNG. Normalize page images before generating thumbnails or
-      # storing them, matching the previous 16-bit grayscale output.
+      # Pillow no longer encodes mode I as PNG. Convert at write time so
+      # the original samples and PNM format remain available to the page.
       substituteInPlace scantpaper/page.py \
-        --replace-fail \
-          $'        if self.resolution and not isinstance(self.resolution, tuple):' \
-          $'        if self.image_object.mode == "I":\n            self.image_object = self.image_object.convert("I;16")\n\n        if self.resolution and not isinstance(self.resolution, tuple):' \
-        --replace-fail '    "I": 32,' $'    "I": 32,\n    "I;16": 16,'
-
-      # A queued quit is not a completed quit. Wait for sane.exit() before the
-      # next frontend test opens the same process-global SANE backend.
-      substituteInPlace scantpaper/tests/test_0821_frontend_image_sane.py \
-        --replace-fail \
-          $'\n    thread.send("quit")\n' \
-          $'\n    thread.send("quit")\n    thread.join(timeout=10)\n    assert not thread.is_alive()\n' \
-        --replace-fail \
-          $'\n        thread.send("quit")\n' \
-          $'\n        thread.send("quit")\n        thread.join(timeout=10)\n        assert not thread.is_alive()\n'
-
-      # Keep the assertions, but don't time out rendering 1500 text boxes or
-      # running a full OCR pipeline after just two seconds on a busy builder.
-      substituteInPlace scantpaper/tests/test_7_canvas.py --replace-fail \
-        $'        GLib.timeout_add(2000, mlp.quit)\n        mlp.run()\n\n        # Verify it actually loaded all words' \
-        $'        GLib.timeout_add_seconds(20, mlp.quit)\n        mlp.run()\n\n        # Verify it actually loaded all words'
-      substituteInPlace scantpaper/tests/test_51_process_chain.py --replace-fail \
-        $'    GLib.timeout_add(2000, mlp.quit)  # to prevent it hanging\n    mlp.run()\n\n    assert (\n        asserts == 4' \
-        $'    GLib.timeout_add_seconds(20, mlp.quit)\n    mlp.run()\n\n    assert (\n        asserts == 4'
-    '';
-
-    # The tests use SANE's simulated scanner. Don't probe or tear down real
-    # scanner drivers in the build sandbox; leave the runtime config alone.
-    preCheck = (old.preCheck or "") + ''
-      export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
-      export SANE_CONFIG_DIR="$TMPDIR/scantpaper-sane"
-      mkdir -p "$SANE_CONFIG_DIR"
-      printf 'test\n' > "$SANE_CONFIG_DIR/dll.conf"
-      ln -s ${pkgs.sane-backends}/etc/sane.d/test.conf "$SANE_CONFIG_DIR/test.conf"
+        --replace-fail 'class Page:' \
+          $'def _png_image(image):\n    return image.convert("I;16") if image.mode == "I" else image\n\n\nclass Page:' \
+        --replace-fail '    "I": 32,' $'    "I": 32,\n    "I;16": 16,' \
+        --replace-fail 'self.image_object.save(img_byte_arr, format="PNG")' \
+          '_png_image(self.image_object).save(img_byte_arr, format="PNG")' \
+        --replace-fail 'self.image_object.save(filename.name)' \
+          '_png_image(self.image_object).save(filename.name)' \
+        --replace-fail $'\n        image.save(filename, dpi=(xresolution, yresolution))' \
+          $'\n        _png_image(image).save(filename, dpi=(xresolution, yresolution))'
     '';
   });
 in

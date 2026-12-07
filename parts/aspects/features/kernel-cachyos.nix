@@ -9,6 +9,12 @@
             makeFlags = (old.makeFlags or []) ++ [
               "CC=${super.kernel.stdenv.cc}/bin/clang"
             ];
+            # Sign after stripping so the module signatures remain valid.
+            postFixup = (old.postFixup or "") + ''
+              for module in vmmon vmnet; do
+                ${pkgs.kmodigest}/bin/kmodigest "$out/lib/modules/${super.kernel.modDirVersion}/misc/$module.ko"
+              done
+            '';
           });
         });
       };
