@@ -16,6 +16,7 @@
     ];
 
     nixos = { ... }: {
+      security.pki.certificateFiles = [ ../../../certs/homelab-ca.crt ];
       netscape.system.networking.firewall.http.enable = true;
       netscape.system.htb.enable = true;
       netscape.system.htb.vpn.enable = true;
