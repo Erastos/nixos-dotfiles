@@ -76,7 +76,6 @@ in
 
     programs.neovim = {
       enable = true;
-      package = pkgs.unstable.neovim-unwrapped;
       withRuby = false;
       withPython3 = false;
     };
