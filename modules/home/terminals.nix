@@ -1,4 +1,4 @@
-{ config, lib, ... }:
+{ config, pkgs, lib, ... }:
 
 let
   cfg = config.netscape.home.terminals;
@@ -72,6 +72,7 @@ in
     (lib.mkIf cfg.foot.enable {
       programs.foot = {
         enable = true;
+        package = pkgs.unstable.foot;
         settings = {
           main = {
             font = "Hack Nerd Font:size=12";
