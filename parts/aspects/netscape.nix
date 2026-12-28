@@ -25,7 +25,7 @@
       else "cyberpunk-neon";
     netscape.home.colors.terminalScheme = "midnight-prism";
     netscape.home.terminals.foot.enable = true;
-    netscape.home.wm.niri.enable        = false;
+    netscape.home.wm.niri.enable        = true;
     # Change this value to switch between the cyberpunk and Bluecurve rice.
     netscape.home.wm.niri.profile = "enterprise-2000";
   };
