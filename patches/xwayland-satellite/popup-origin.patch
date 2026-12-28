@@ -1,0 +1,71 @@
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -1609,6 +1609,7 @@
+             .unwrap();
+         let (parent_window, parent_scale, parent_role) = parent_query.get().unwrap();
+         let parent_dims = parent_window.attrs.dims;
++        let parent_offset = parent_window.output_offset;
+         let initial_scale = parent_scale.0;
+         *scale = *parent_scale;
+ 
+@@ -1645,6 +1646,15 @@
+             entity,
+         );
+ 
++        // The first configure is parent-relative and can precede wl_surface.enter.
++        // Seed the origin without moving the X window: its coordinates are already global.
++        drop(parent_query);
++        drop(query);
++        self.world
++            .get::<&mut WindowData>(entity)
++            .unwrap()
++            .output_offset = parent_offset;
++
+         PopupData {
+             popup,
+             positioner,
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -1939,6 +1939,42 @@
+ }
+ 
+ #[test]
++fn popup_reposition_before_output_enter() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    f.new_output(0, 0);
++    let (_, output) = f.new_output(1920, 240);
++    f.run();
++    let parent = Window::new(1);
++    let (_, top) = f.create_toplevel(&comp, parent);
++    f.testwl.move_surface_to_output(top, &output);
++    f.run();
++
++    let menu = Window::new(2);
++    let (_, id) = f.create_popup(&comp, PopupBuilder::new(menu, parent, top).x(1940).y(255));
++    let mut dims = WindowDims {
++        x: 1940,
++        y: 255,
++        width: 50,
++        height: 50,
++    };
++    f.assert_window_dimensions(menu, id, dims);
++    dims.x += 8;
++    f.reconfigure_window(menu, dims, true);
++    f.run();
++    f.run();
++    let pos = &f
++        .testwl
++        .get_surface_data(id)
++        .unwrap()
++        .popup()
++        .positioner_state;
++    assert_eq!(pos.offset, testwl::Vec2 { x: 28, y: 15 });
++    f.testwl.move_surface_to_output(id, &output);
++    f.run();
++    f.assert_window_dimensions(menu, id, dims);
++}
++
++#[test]
+ fn output_offset_surface_positioning() {
+     let (mut f, comp) = TestFixture::new_with_compositor();
+ 

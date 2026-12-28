@@ -1,0 +1,282 @@
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -706,7 +706,18 @@
+             wm_class,
+             wm_normal_hints: size_hints,
+         };
+-        let role = heuristics.guess_window_role(&self.window_atoms);
++        // Wine's dummy parent hosts detached GL/Vulkan children (#537). Check
++        // opacity only for convincing candidates and re-evaluate on every map.
++        let role = if heuristics.is_hidden_helper_candidate()
++            && server_state
++                .window_dims(window)
++                .is_some_and(|d| d.width == 1 && d.height == 1)
++            && self.is_fully_transparent(window)?
++        {
++            WindowRole::HiddenHelper
++        } else {
++            heuristics.guess_window_role(&self.window_atoms)
++        };
+         if log::log_enabled!(target: "window_role_heuristics", log::Level::Debug) {
+             debug!(
+                 target: "window_role_heuristics",
+@@ -852,6 +863,21 @@
+         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+     }
+ 
++    fn is_fully_transparent(&self, window: x::Window) -> XResult<bool> {
++        let cookie = self.get_property_cookie(
++            window,
++            self.atoms.net_wm_window_opacity,
++            x::ATOM_CARDINAL,
++            1,
++        );
++        let reply = self.connection.wait_for_reply(cookie)?;
++        // Require exactly one CARDINAL, not a missing, malformed or truncated property.
++        Ok(reply.r#type() == x::ATOM_CARDINAL
++            && reply.format() == 32
++            && reply.bytes_after() == 0
++            && reply.value::<u32>() == [0])
++    }
++
+     fn get_override_redirect(&self, window: x::Window) -> XResult<bool> {
+         self.connection
+             .wait_for_reply(
+@@ -955,6 +981,7 @@
+         net_wm_cm_s0 => b"_NET_WM_CM_S0" only_if_exists = false,
+         wm_check => b"_NET_SUPPORTING_WM_CHECK" only_if_exists = false,
+         net_wm_name => b"_NET_WM_NAME" only_if_exists = false,
++        net_wm_window_opacity => b"_NET_WM_WINDOW_OPACITY" only_if_exists = false,
+         wm_pid => b"_NET_WM_PID" only_if_exists = false,
+         net_wm_state => b"_NET_WM_STATE" only_if_exists = false,
+         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
+@@ -1177,6 +1204,8 @@
+     #[default]
+     Toplevel,
+     Popup,
++    /// A mapped X11 parent for offscreen children, not a desktop window.
++    HiddenHelper,
+     /// A special type of toplevel which is constrained to a fixed size
+     /// Commonly the window which displays while the main application is starting up
+     Splash,
+@@ -1206,6 +1235,15 @@
+     wm_normal_hints: Option<WmNormalHints>,
+ }
+ impl WindowRoleHeuristics {
++    fn is_hidden_helper_candidate(&self) -> bool {
++        self.override_redirect
++            && !self.has_transient_for
++            && self.wm_class.is_none()
++            && self.window_types.is_empty()
++            && self.motif_wm_hints.is_none()
++            && self.wm_normal_hints.is_none()
++    }
++
+     fn guess_window_role(&self, window_atoms: &WindowTypes) -> WindowRole {
+         if self.override_redirect {
+             return WindowRole::Popup;
+--- a/src/xstate/tests.rs
++++ b/src/xstate/tests.rs
+@@ -113,6 +113,43 @@
+         assert_eq!(win.guess_window_role(&win_types), WindowRole::Toplevel);
+     }
+ 
++    #[test]
++    fn hidden_helper_excludes_identifiable_windows() {
++        let win_types = WindowTypes::new();
++        let candidate = || WindowRoleHeuristics {
++            override_redirect: true,
++            ..Default::default()
++        };
++        assert!(candidate().is_hidden_helper_candidate());
++        assert!(!WindowRoleHeuristics::default().is_hidden_helper_candidate());
++
++        for win in [
++            WindowRoleHeuristics {
++                has_transient_for: true,
++                ..candidate()
++            },
++            WindowRoleHeuristics {
++                wm_class: Some("yabridge-host.exe".into()),
++                ..candidate()
++            },
++            WindowRoleHeuristics {
++                window_types: vec![win_types.tooltip],
++                ..candidate()
++            },
++            WindowRoleHeuristics {
++                motif_wm_hints: Some(motif::Hints::default()),
++                ..candidate()
++            },
++            WindowRoleHeuristics {
++                wm_normal_hints: Some(Default::default()),
++                ..candidate()
++            },
++        ] {
++            assert!(!win.is_hidden_helper_candidate());
++            assert_eq!(win.guess_window_role(&win_types), WindowRole::Popup);
++        }
++    }
++
+     // https://github.com/Supreeeme/xwayland-satellite/issues/110
+     // Popup because _MOTIF_WM_HINTS indicates user cannot interact which the window
+     #[test]
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -934,6 +934,11 @@
+             .override_redirect = override_redirect;
+     }
+ 
++    pub(super) fn window_dims(&self, window: x::Window) -> Option<WindowDims> {
++        let id = *self.windows.get(&window)?;
++        Some(self.world.get::<&WindowData>(id).ok()?.attrs.dims)
++    }
++
+     pub fn set_window_role(&mut self, window: x::Window, role: WindowRole) {
+         let Some(id) = self.windows.get(&window).copied() else {
+             debug!("not setting role {role:?} for unknown window {window:?}");
+@@ -1126,7 +1131,7 @@
+ 
+         debug!("Reconfiguring {:?} {:?}", event.window(), dims);
+ 
+-        if !win.mapped {
++        if !win.mapped || win.attrs.role == WindowRole::HiddenHelper {
+             win.attrs.dims = dims;
+             return;
+         }
+@@ -1560,7 +1565,8 @@
+             self.request_activation(target, ActivationSource::Map);
+         }
+     }
+-    /// Creates the appropriate xdg role (toplevel or popup) for the given window.
++
++    /// Creates an xdg role for desktop windows, leaving hidden helpers roleless.
+     /// Returns `true` if the created window is a toplevel.
+     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
+         let xdg_surface;
+@@ -1570,13 +1576,19 @@
+ 
+         {
+             let data = self.world.entity(entity).unwrap();
++            let mut window_data = data.get::<&mut WindowData>().unwrap();
++            if window_data.attrs.role == WindowRole::HiddenHelper {
++                // Keep the X window mapped and forward wl_surface commits without
++                // an xdg configure, popup dismissal or toplevel activation.
++                return false;
++            }
++
+             let surface = data.get::<&client::wl_surface::WlSurface>().unwrap();
+             surface.attach(None, 0, 0);
+             surface.commit();
+ 
+             xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
+ 
+-            let mut window_data = data.get::<&mut WindowData>().unwrap();
+             let dims = window_data.attrs.dims;
+             fullscreen = window_data.pending_fullscreen.take().unwrap_or_else(|| {
+                 self.world
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -1284,6 +1284,47 @@
+ }
+ 
+ #[test]
++fn hidden_helper_forwards_buffers_without_an_xdg_configure() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let win = Window::new(1);
++    let dims = WindowDims {
++        width: 1,
++        height: 1,
++        ..Default::default()
++    };
++    f.new_window(
++        win,
++        true,
++        WindowData {
++            dims,
++            ..Default::default()
++        },
++    );
++    f.satellite
++        .set_window_role(win, crate::xstate::WindowRole::HiddenHelper);
++
++    for _ in 0..2 {
++        let (buffer, surface) = comp.create_surface();
++        f.map_window(&comp, win, &surface.obj, &buffer);
++        surface.obj.damage_buffer(0, 0, 1, 1);
++        surface.obj.commit();
++        f.run();
++
++        let id = f.check_new_surface();
++        let data = f.testwl.get_surface_data(id).unwrap();
++        assert!(data.role.is_none());
++        assert!(data.buffer.is_some());
++        assert!(data.last_damage.is_some());
++        assert_eq!(f.connection().focused_window, None);
++
++        f.satellite.unmap_window(win);
++        surface.obj.destroy();
++        f.run();
++        assert!(f.testwl.get_surface_data(id).is_none());
++    }
++}
++
++#[test]
+ fn popup_window_changes_surface() {
+     let (mut f, comp) = TestFixture::new_with_compositor();
+     let t_win = Window::new(1);
+--- a/tests/integration.rs
++++ b/tests/integration.rs
+@@ -355,6 +355,7 @@
+     struct Atoms {
+         wm_protocols => b"WM_PROTOCOLS",
+         net_active_window => b"_NET_ACTIVE_WINDOW",
++        net_wm_window_opacity => b"_NET_WM_WINDOW_OPACITY",
+         wm_delete_window => b"WM_DELETE_WINDOW",
+         net_wm_state => b"_NET_WM_STATE",
+         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
+@@ -1899,6 +1900,44 @@
+ }
+ 
+ #[test]
++fn hidden_helper_keeps_child_viewable_until_unmap() {
++    let mut f = Fixture::new();
++    let mut conn = Connection::new(&f.display);
++    let toplevel = conn.new_window(conn.root, 0, 0, 100, 100, false);
++    let parent_surface = f.map_as_toplevel(&mut conn, toplevel);
++
++    let helper = conn.new_window(conn.root, 0, 0, 1, 1, true);
++    let opacity = conn.atoms.net_wm_window_opacity;
++    conn.set_property(helper, x::ATOM_CARDINAL, opacity, &[0_u32]);
++    conn.map_window(helper);
++    f.wait_and_dispatch();
++    let surface = f.testwl.last_created_surface_id().unwrap();
++    assert_ne!(surface, parent_surface);
++    assert!(f.testwl.get_surface_data(surface).unwrap().role.is_none());
++
++    let child = conn.new_window(helper, 0, 0, 20, 20, false);
++    conn.map_window(child);
++    let popup = conn.new_window(conn.root, 0, 0, 20, 20, true);
++    conn.set_property(popup, x::ATOM_CARDINAL, opacity, &[0_u32]);
++    let popup_surface = f.map_as_popup(&mut conn, popup);
++    f.testwl.popup_done(popup_surface);
++    f.wait_and_dispatch();
++    let child_state = || {
++        conn.get_reply(&x::GetWindowAttributes { window: child })
++            .map_state()
++    };
++    assert_eq!(child_state(), x::MapState::Viewable);
++
++    conn.unmap_window(helper);
++    f.wait_and_dispatch();
++    assert_eq!(child_state(), x::MapState::Unviewable);
++
++    // Same XID, but no longer a valid zero-opacity property.
++    conn.set_property(helper, x::ATOM_CARDINAL, opacity, &[0_u32, 1]);
++    f.map_as_popup(&mut conn, helper);
++}
++
++#[test]
+ fn popup_done() {
+     let mut f = Fixture::new();
+     let mut conn = Connection::new(&f.display);

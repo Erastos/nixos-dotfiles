@@ -46,19 +46,24 @@ lib.mkIf cfg.niri.enable {
     xwayland-satellite
   ];
 
-  environment.sessionVariables = lib.mkIf hwCfg.nvidia.enable {
-    LIBVA_DRIVER_NAME         = "nvidia";
-    XDG_SESSION_TYPE          = "wayland";
-    GBM_BACKEND               = "nvidia-drm";
-    __GLX_VENDOR_LIBRARY_NAME = "nvidia";
-    WLR_NO_HARDWARE_CURSORS   = "1";
-    NIXOS_OZONE_WL            = "1";
-    MOZ_ENABLE_WAYLAND        = "1";
-    QT_QPA_PLATFORM           = "wayland";
-    # SDL_VIDEODRIVER intentionally omitted: setting it to "wayland" globally
-    # breaks Steam's XWayland-based processes (steamwebhelper, pressure-vessel).
-    CLUTTER_BACKEND           = "wayland";
-  };
+  environment.sessionVariables = lib.mkMerge [
+    (lib.mkIf (cfg.niri.xwaylandPrimaryOutput != null) {
+      XWAYLAND_SATELLITE_PRIMARY_OUTPUT = cfg.niri.xwaylandPrimaryOutput;
+    })
+    (lib.mkIf hwCfg.nvidia.enable {
+      LIBVA_DRIVER_NAME         = "nvidia";
+      XDG_SESSION_TYPE          = "wayland";
+      GBM_BACKEND               = "nvidia-drm";
+      __GLX_VENDOR_LIBRARY_NAME = "nvidia";
+      WLR_NO_HARDWARE_CURSORS   = "1";
+      NIXOS_OZONE_WL            = "1";
+      MOZ_ENABLE_WAYLAND        = "1";
+      QT_QPA_PLATFORM           = "wayland";
+      # SDL_VIDEODRIVER intentionally omitted: setting it to "wayland" globally
+      # breaks Steam's XWayland-based processes (steamwebhelper, pressure-vessel).
+      CLUTTER_BACKEND           = "wayland";
+    })
+  ];
 
   xdg.terminal-exec = {
     enable           = true;

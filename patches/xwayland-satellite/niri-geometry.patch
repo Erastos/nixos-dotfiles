@@ -1,0 +1,819 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,4 +1,5 @@
+-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::os::unix::net::UnixStream;
+ 
+ fn main() {
+     let arg_data = parse_args();
+@@ -21,6 +22,12 @@
+         std::mem::take(&mut self.listenfds)
+     }
+ 
++    fn server(&self) -> Option<UnixStream> {
++        // Only Niri's on-demand launcher passes the compositor connection on stdin.
++        (std::env::var_os("NIRI_SATELLITE_WAYLAND_STDIN").as_deref() == Some("1".as_ref()))
++            .then(|| UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap()))
++    }
++
+     fn flags(&self) -> &[String] {
+         &self.flags
+     }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -110,6 +110,9 @@
+         ])
+         .args(data.flags())
+         .env("WAYLAND_DISPLAY", socket.socket_name().unwrap())
++        // Never let Xwayland inherit the private compositor connection.
++        .env_remove("NIRI_SATELLITE_WAYLAND_STDIN")
++        .stdin(Stdio::null())
+         .stderr(Stdio::piped())
+         .spawn()
+         .unwrap();
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -73,6 +73,10 @@
+         wl_surface::WlSurface,
+     },
+ };
++use wl_drm::satellite_geometry::client::{
++    self as satellite_geometry, niri_satellite_manager_v1::NiriSatelliteManagerV1,
++    niri_satellite_window_v1::NiriSatelliteWindowV1,
++};
+ use wl_drm::{client::wl_drm::WlDrm as WlDrmClient, server::wl_drm::WlDrm as WlDrmServer};
+ use xcb::x;
+ 
+@@ -277,6 +281,9 @@
+     fn destroy(&mut self) {
+         match self {
+             SurfaceRole::Toplevel(Some(t)) => {
++                if let Some(watch) = t.geometry.take() {
++                    watch.proxy.destroy();
++                }
+                 if let Some(decoration) = t.decoration.wl.take() {
+                     decoration.destroy();
+                 }
+@@ -303,12 +310,40 @@
+ #[derive(Debug)]
+ struct ToplevelData {
+     toplevel: XdgToplevel,
++    geometry: Option<GeometryWatch>,
+     xdg: XdgSurfaceData,
+     configure_fullscreen: bool,
+     decoration: decoration::DecorationsData,
+ }
+ 
+ #[derive(Debug)]
++struct GeometryWatch {
++    proxy: NiriSatelliteWindowV1,
++    placement: Option<Placement>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++struct Placement {
++    output: (i32, i32),
++    surface: (i32, i32),
++}
++
++impl GeometryWatch {
++    fn position(&self, offset: GlobalOutputOffset, fullscreen: bool) -> Option<(i16, i16)> {
++        let Placement { output, surface } = self.placement?;
++        offset.x.owner?;
++        offset.y.owner?;
++        // Wine interprets an animated fullscreen surface moving off the monitor
++        // origin as a windowed move. Keep the latest offset for fullscreen exit.
++        let (x, y) = if fullscreen { (0, 0) } else { surface };
++        Some((
++            x_coordinate(i64::from(output.0) + i64::from(x) - i64::from(offset.x.value)),
++            x_coordinate(i64::from(output.1) + i64::from(y) - i64::from(offset.y.value)),
++        ))
++    }
++}
++
++#[derive(Debug)]
+ struct PopupData {
+     popup: XdgPopup,
+     positioner: XdgPositioner,
+@@ -369,8 +404,8 @@
+     }
+ }
+ 
+-fn x_coordinate(value: i32) -> i16 {
+-    value.clamp(i16::MIN.into(), i16::MAX.into()) as i16
++fn x_coordinate(value: impl Into<i64>) -> i16 {
++    value.into().clamp(i16::MIN.into(), i16::MAX.into()) as i16
+ }
+ 
+ trait Event {
+@@ -457,6 +492,7 @@
+ impl_event! {
+ enum ObjectEvent {
+     Surface(event::SurfaceEvents),
++    Geometry(event::GeometryEvent),
+     Buffer(client::wl_buffer::Event),
+     Seat(client::wl_seat::Event),
+     Pointer(client::wl_pointer::Event),
+@@ -611,6 +647,7 @@
+     viewporter: WpViewporter,
+     fractional_scale: Option<WpFractionalScaleManagerV1>,
+     decoration_manager: Option<ZxdgDecorationManagerV1>,
++    geometry_manager: Option<NiriSatelliteManagerV1>,
+     selection_states: selection::SelectionStates<S>,
+     last_kb_serial: Option<(client::wl_seat::WlSeat, u32)>,
+     keyboard_owner: Option<Entity>,
+@@ -685,6 +722,10 @@
+             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
+             .ok();
+ 
++        let geometry_manager = global_list
++            .bind::<NiriSatelliteManagerV1, _, _>(&qh, 1..=1, ())
++            .ok();
++
+         let selection_states = selection::SelectionStates::new(&global_list, &qh);
+ 
+         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
+@@ -737,6 +778,7 @@
+             new_scale: None,
+             current_scale: 1.0,
+             decoration_manager,
++            geometry_manager,
+             world,
+         };
+         Self {
+@@ -1012,15 +1054,25 @@
+             let Ok(mut data) = world.get::<&mut WindowData>(entity) else {
+                 continue;
+             };
+-            let pos = output
+-                .and_then(|out| world.get::<&OutputDimensions>(out.current).ok())
+-                .map(|d| {
+-                    (
+-                        x_coordinate(d.x.saturating_sub(state.global_output_offset.x.value)),
+-                        x_coordinate(d.y.saturating_sub(state.global_output_offset.y.value)),
+-                    )
+-                })
+-                .unwrap_or((data.attrs.dims.x, data.attrs.dims.y));
++            if !data.mapped {
++                continue;
++            }
++            // A watched surface can be off-workspace or between outputs.
++            // Keep its last position until a new placement is available;
++            // wl_surface.enter alone doesn't identify its layout output.
++            let pos = if let Some(watch) = &top.geometry {
++                watch.position(state.global_output_offset, data.fullscreen.confirmed)
++            } else {
++                output
++                    .and_then(|out| world.get::<&OutputDimensions>(out.current).ok())
++                    .map(|d| {
++                        (
++                            x_coordinate(d.x.saturating_sub(state.global_output_offset.x.value)),
++                            x_coordinate(d.y.saturating_sub(state.global_output_offset.y.value)),
++                        )
++                    })
++            }
++            .unwrap_or((data.attrs.dims.x, data.attrs.dims.y));
+             data.apply_position(pos, *window, &mut self.connection);
+         }
+         for (entity, (window, role, _)) in windows.iter() {
+@@ -1062,7 +1114,10 @@
+ 
+         let globals = std::mem::take(&mut self.world.removed_globals);
+         for global in globals {
+-            let (global_struct, global_id) = self.globals_map.remove(&global).unwrap();
++            // Globals bound privately by Satellite aren't forwarded to Xwayland.
++            let Some((global_struct, global_id)) = self.globals_map.remove(&global) else {
++                continue;
++            };
+             self.dh.disable_global::<InnerServerState<S>>(global_id);
+             if global_struct.interface == <WlOutput>::interface().name {
+                 self.remove_output(global);
+@@ -1944,6 +1999,10 @@
+             .world
+             .get::<&client::wl_surface::WlSurface>(entity)
+             .unwrap();
++        let geometry = self.geometry_manager.as_ref().map(|manager| GeometryWatch {
++            proxy: manager.watch(&surface, &self.qh, entity),
++            placement: None,
++        });
+         let needs_satellite_decorations =
+             wl_decoration.is_none() && window.attrs.decorations.is_none_or(|d| d.is_serverside());
+         let (sat_decoration, buf) = needs_satellite_decorations
+@@ -1979,6 +2038,7 @@
+                 pending: None,
+             },
+             toplevel,
++            geometry,
+             configure_fullscreen: false,
+             decoration: DecorationsData {
+                 wl: wl_decoration,
+--- a/src/server/clientside.rs
++++ b/src/server/clientside.rs
+@@ -1,6 +1,8 @@
+ use super::decoration::DecorationMarker;
+ 
+-use super::{GlobalName, ObjectEvent};
++use super::{
++    GeometryEvent, GlobalName, NiriSatelliteManagerV1, NiriSatelliteWindowV1, ObjectEvent,
++};
+ use hecs::{Entity, World};
+ use smithay_client_toolkit::{
+     activation::{ActivationHandler, RequestData, RequestDataExt},
+@@ -190,12 +192,33 @@
+ delegate_noop!(MyWorld: XdgActivationV1);
+ delegate_noop!(MyWorld: ZxdgDecorationManagerV1);
+ delegate_noop!(MyWorld: WpFractionalScaleManagerV1);
++delegate_noop!(MyWorld: NiriSatelliteManagerV1);
+ delegate_noop!(MyWorld: ZwpPrimarySelectionDeviceManagerV1);
+ delegate_noop!(MyWorld: WlSubsurface);
+ delegate_noop!(MyWorld: WpLinuxDrmSyncobjManagerV1);
+ delegate_noop!(MyWorld: WpLinuxDrmSyncobjSurfaceV1);
+ delegate_noop!(MyWorld: WpLinuxDrmSyncobjTimelineV1);
+ 
++impl Dispatch<NiriSatelliteWindowV1, Entity> for MyWorld {
++    fn event(
++        state: &mut Self,
++        watch: &NiriSatelliteWindowV1,
++        event: Event<NiriSatelliteWindowV1>,
++        key: &Entity,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        state.events.push((
++            *key,
++            GeometryEvent {
++                watch: watch.id(),
++                event,
++            }
++            .into(),
++        ));
++    }
++}
++
+ impl Dispatch<WlRegistry, GlobalListContents> for MyWorld {
+     fn event(
+         state: &mut Self,
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -86,6 +86,77 @@
+     pub scale: SurfaceScaleFactor,
+ }
+ 
++pub(super) struct GeometryEvent {
++    pub watch: wayland_client::backend::ObjectId,
++    pub event: satellite_geometry::niri_satellite_window_v1::Event,
++}
++
++impl Event for GeometryEvent {
++    fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
++        use satellite_geometry::niri_satellite_window_v1::Event;
++        let state = &mut state.inner;
++        let Ok(mut role) = state.world.get::<&mut SurfaceRole>(target) else {
++            return;
++        };
++        let SurfaceRole::Toplevel(Some(top)) = &mut *role else {
++            return;
++        };
++        let Some(watch) = &mut top.geometry else {
++            return;
++        };
++        // The same entity can acquire another role before dispatch. ObjectId
++        // includes the generation, unlike an XID or a raw Wayland protocol ID.
++        if watch.proxy.id() != self.watch {
++            return;
++        }
++
++        let placement = match self.event {
++            Event::Unavailable => None,
++            Event::Placement {
++                output,
++                output_x,
++                output_y,
++                x,
++                y,
++                logical_width,
++                logical_height,
++                pixel_width,
++                pixel_height,
++                scale_120,
++                parent,
++                flags,
++            } => {
++                // This is committed geometry (including any decorations), not
++                // a configure. Never infer an X parent, size or fullscreen
++                // transition from a snapshot that may trail xdg-shell.
++                let visible = flags & 1 != 0;
++                let fullscreen = flags & 2 != 0;
++                trace!(
++                    "{target:?} on {output} ({output_x},{output_y}) + ({x},{y}) \
++                     {logical_width}x{logical_height} logical, {pixel_width}x{pixel_height} px \
++                     scale {scale_120}/120 parent {parent} visible {visible} fullscreen {fullscreen}"
++                );
++                (visible
++                    && !output.is_empty()
++                    && scale_120 > 0
++                    && logical_width > 0
++                    && logical_height > 0
++                    && pixel_width > 0
++                    && pixel_height > 0)
++                    .then_some(Placement {
++                        output: (output_x, output_y),
++                        surface: (x, y),
++                    })
++            }
++            _ => return,
++        };
++        if watch.placement != placement {
++            watch.placement = placement;
++            state.geometry_changed = true;
++        }
++    }
++}
++
+ #[derive(Debug)]
+ pub(crate) enum SurfaceEvents {
+     WlSurface(client::wl_surface::Event),
+@@ -313,7 +384,11 @@
+                     popup.offset.logical = (pending.x, pending.y);
+                 }
+                 SurfaceRole::Toplevel(Some(top)) => {
+-                    if first_configure {
++                    // Until Niri reports the output, keep a fullscreen client's
++                    // initial X position rather than moving it to monitor zero.
++                    if first_configure
++                        && !(top.geometry.is_some() && window.fullscreen.confirmed)
++                    {
+                         (dims.x, dims.y) = (0, 0);
+                     }
+                     if height > 0
+--- a/src/server/dispatch.rs
++++ b/src/server/dispatch.rs
+@@ -142,13 +142,13 @@
+                 }
+             }
+             Request::<WlSurface>::Destroy => {
+-                if !data.has::<x::Window>() {
+-                    cmd.despawn(*entity);
+-                }
+-
+                 if let Some(role) = role.as_mut() {
+                     role.destroy();
++                    cmd.remove_one::<SurfaceRole>(*entity);
+                 }
++                if !data.has::<x::Window>() {
++                    cmd.despawn(*entity);
++                }
+                 client.destroy();
+ 
+                 debug!(
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -2384,6 +2384,331 @@
+ }
+ 
+ #[test]
++fn satellite_geometry_translates_once_and_moves_popup_with_parent() {
++    let mut f = TestFixture::new_pre_connect(|server| {
++        server.enable_satellite_geometry();
++        server.enable_fractional_scale();
++    });
++    let comp = f.compositor();
++    let (_, left) = f.new_output(-1920, -180);
++    let (_, right) = f.new_output(640, 40);
++    let parent = Window::new(1);
++    let (_, top) = f.create_toplevel(&comp, parent);
++    let data = f.testwl.get_surface_data(top).unwrap();
++    let watch = data.geometry.clone().unwrap();
++    data.fractional.as_ref().unwrap().preferred_scale(180);
++    // Committed decorated size and fullscreen lag the xdg configure.
++    watch.placement(
++        "WL-2".into(),
++        640,
++        40,
++        37,
++        -13,
++        90,
++        120,
++        135,
++        180,
++        180,
++        0,
++        3,
++    );
++    f.testwl.move_surface_to_output(top, &right);
++    f.testwl.configure_toplevel(top, 101, 103, vec![]);
++    f.run();
++
++    let dims = WindowDims {
++        x: 2597,
++        y: 207,
++        width: 152,
++        height: 155,
++    };
++    assert_eq!(f.connection().window(parent).dims, dims);
++    assert!(!f.connection().window(parent).fullscreen);
++
++    let menu = Window::new(2);
++    let (_, popup) = f.create_popup(
++        &comp,
++        PopupBuilder::new(menu, parent, top)
++            .x(2587)
++            .y(217)
++            .scale(1.5),
++    );
++    assert!(f.testwl.get_surface_data(popup).unwrap().geometry.is_none());
++    let before = f.connection().set_window_dims_counter;
++    // Overlap and intermediate placements must not generate extra X moves.
++    f.testwl.move_surface_to_output(top, &left);
++    watch.placement(
++        "WL-2".into(),
++        640,
++        40,
++        10,
++        12,
++        101,
++        103,
++        152,
++        155,
++        180,
++        0,
++        1,
++    );
++    watch.placement(
++        "WL-2".into(),
++        640,
++        40,
++        -3,
++        14,
++        101,
++        103,
++        152,
++        155,
++        180,
++        0,
++        1,
++    );
++    f.testwl.dispatch();
++    f.run();
++    assert_eq!(f.connection().set_window_dims_counter, before + 2);
++    assert_eq!(
++        f.connection().window(parent).dims,
++        WindowDims {
++            x: 2557,
++            y: 234,
++            ..dims
++        }
++    );
++    let menu_dims = f.connection().window(menu).dims;
++    assert_eq!((menu_dims.x, menu_dims.y), (2547, 244));
++
++    // Moving only the other monitor changes the translation, not the
++    // compositor's snapshot or the parent's fractional popup offset.
++    f.testwl.move_output(&left, -2000, -200);
++    f.run();
++    assert_eq!(
++        f.connection().window(parent).dims,
++        WindowDims {
++            x: 2637,
++            y: 254,
++            ..dims
++        }
++    );
++    let menu_dims = f.connection().window(menu).dims;
++    assert_eq!((menu_dims.x, menu_dims.y), (2627, 264));
++}
++
++#[test]
++fn satellite_geometry_fullscreen_ignores_animation_not_output_changes() {
++    let mut f = TestFixture::new_pre_connect(testwl::Server::enable_satellite_geometry);
++    let comp = f.compositor();
++    f.new_output(-1000, -200);
++    f.new_output(0, 0);
++    let win = Window::new(1);
++    let (buffer, surface) = comp.create_surface();
++    let dims = WindowDims {
++        x: 1000,
++        y: 200,
++        width: 100,
++        height: 100,
++    };
++    f.new_window(
++        win,
++        false,
++        WindowData {
++            mapped: true,
++            dims,
++            fullscreen: true,
++        },
++    );
++    f.map_window(&comp, win, &surface.obj, &buffer);
++    f.run();
++    let top = f.check_new_surface();
++    let watch = f
++        .testwl
++        .get_surface_data(top)
++        .unwrap()
++        .geometry
++        .clone()
++        .unwrap();
++    assert_eq!(f.connection().window(win).dims, dims);
++
++    // Separate dispatches, as during Niri's horizontal view animation.
++    let before = f.connection().set_window_dims_counter;
++    for x in [932, 510, 1] {
++        watch.placement("WL-2".into(), 0, 0, x, 33, 100, 100, 100, 100, 120, 0, 3);
++        f.testwl.dispatch();
++        f.run();
++        assert_eq!(f.connection().window(win).dims, dims);
++    }
++    assert_eq!(f.connection().set_window_dims_counter, before);
++
++    // A real output move still applies. The placement flag may lag xdg-shell.
++    watch.placement("WL-1".into(), -1000, -200, 8, 12, 100, 100, 100, 100, 120, 0, 1);
++    f.testwl.dispatch();
++    f.run();
++    let moved = WindowDims { x: 0, y: 0, ..dims };
++    assert_eq!(f.connection().window(win).dims, moved);
++    f.testwl.configure_toplevel(top, 100, 100, vec![]);
++    f.run();
++    assert_eq!(
++        f.connection().window(win).dims,
++        WindowDims { x: 8, y: 12, ..dims }
++    );
++    f.testwl
++        .configure_toplevel(top, 100, 100, vec![xdg_toplevel::State::Fullscreen]);
++    f.run();
++    assert_eq!(f.connection().window(win).dims, moved);
++}
++
++#[test]
++fn satellite_geometry_waits_for_outputs_and_forgets_unavailable_positions() {
++    let mut f = TestFixture::new_pre_connect(testwl::Server::enable_satellite_geometry);
++    let comp = f.compositor();
++    let win = Window::new(1);
++    let (_, top) = f.create_toplevel(&comp, win);
++    let watch = f
++        .testwl
++        .get_surface_data(top)
++        .unwrap()
++        .geometry
++        .clone()
++        .unwrap();
++    let original = f.connection().window(win).dims;
++    watch.placement(
++        "WL-1".into(),
++        -800,
++        -200,
++        51,
++        29,
++        100,
++        100,
++        100,
++        100,
++        120,
++        0,
++        1,
++    );
++    f.testwl.dispatch();
++    f.run();
++    assert_eq!(f.connection().window(win).dims, original);
++
++    let (_, output) = f.new_output(-800, -200);
++    f.run();
++    let placed = WindowDims {
++        x: 51,
++        y: 29,
++        ..original
++    };
++    assert_eq!(f.connection().window(win).dims, placed);
++    watch.unavailable();
++    f.testwl.move_output(&output, -1000, -300);
++    f.run();
++    assert_eq!(f.connection().window(win).dims, placed);
++
++    watch.placement(
++        "WL-1".into(),
++        -1000,
++        -300,
++        10,
++        20,
++        100,
++        100,
++        100,
++        100,
++        120,
++        0,
++        0,
++    );
++    f.testwl.configure_toplevel(top, 90, 80, vec![]);
++    f.run();
++    let resized = WindowDims {
++        width: 90,
++        height: 80,
++        ..placed
++    };
++    assert_eq!(f.connection().window(win).dims, resized);
++
++    watch.placement(
++        "WL-1".into(),
++        -1000,
++        -300,
++        i32::MAX,
++        i32::MIN,
++        90,
++        80,
++        90,
++        80,
++        120,
++        0,
++        1,
++    );
++    f.testwl.dispatch();
++    f.run();
++    assert_eq!(
++        f.connection().window(win).dims,
++        WindowDims {
++            x: i16::MAX,
++            y: i16::MIN,
++            ..resized
++        }
++    );
++}
++
++#[test]
++fn satellite_geometry_watch_does_not_survive_remap() {
++    let mut f = TestFixture::new_pre_connect(testwl::Server::enable_satellite_geometry);
++    let comp = f.compositor();
++    f.new_output(0, 0);
++    let win = Window::new(1);
++    let (old, top) = f.create_toplevel(&comp, win);
++    let watch = f
++        .testwl
++        .get_surface_data(top)
++        .unwrap()
++        .geometry
++        .clone()
++        .unwrap();
++    watch.placement("WL-1".into(), 0, 0, 43, 71, 100, 100, 100, 100, 120, 0, 1);
++    f.testwl.dispatch();
++    f.run();
++    let placed = f.connection().window(win).dims;
++    assert_eq!((placed.x, placed.y), (43, 71));
++
++    watch.placement("WL-1".into(), 0, 0, 400, 500, 100, 100, 100, 100, 120, 0, 1);
++    f.testwl.dispatch();
++    f.satellite.unmap_window(win);
++    f.run();
++    assert!(!watch.is_alive());
++    assert_eq!(f.connection().window(win).dims, placed);
++    old.obj.destroy();
++    f.run();
++
++    let (buffer, surface) = comp.create_surface();
++    f.map_window(&comp, win, &surface.obj, &buffer);
++    let replacement = f.check_new_surface();
++    f.testwl.configure_toplevel(replacement, 110, 90, vec![]);
++    f.run();
++    let mapped = f.connection().window(win).dims;
++    assert_eq!((mapped.x, mapped.y), (0, 0));
++    let watch = f
++        .testwl
++        .get_surface_data(replacement)
++        .unwrap()
++        .geometry
++        .as_ref()
++        .unwrap();
++    watch.placement("WL-1".into(), 0, 0, 11, 18, 110, 90, 110, 90, 120, 0, 1);
++    f.testwl.dispatch();
++    f.run();
++    assert_eq!(
++        f.connection().window(win).dims,
++        WindowDims {
++            x: 11,
++            y: 18,
++            ..mapped
++        }
++    );
++}
++
++#[test]
+ fn output_offset_surface_positioning() {
+     let (mut f, comp) = TestFixture::new_with_compositor();
+ 
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -90,6 +90,11 @@
+ };
+ use wl_drm::server::wl_drm::WlDrm;
+ 
++use wl_drm::satellite_geometry::server::{
++    niri_satellite_manager_v1::{self, NiriSatelliteManagerV1},
++    niri_satellite_window_v1::NiriSatelliteWindowV1,
++};
++
+ #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+ pub struct BufferDamage {
+     pub x: i32,
+@@ -113,6 +118,7 @@
+     pub role: Option<SurfaceRole>,
+     pub last_enter_serial: Option<u32>,
+     pub fractional: Option<WpFractionalScaleV1>,
++    pub geometry: Option<NiriSatelliteWindowV1>,
+     pub viewport: Option<Viewport>,
+     pub moving: bool,
+     pub resizing: Option<xdg_toplevel::ResizeEdge>,
+@@ -927,6 +933,11 @@
+         self.display.flush_clients().unwrap();
+     }
+ 
++    pub fn enable_satellite_geometry(&mut self) {
++        self.dh
++            .create_global::<State, NiriSatelliteManagerV1, _>(1, ());
++    }
++
+     pub fn enable_fractional_scale(&mut self) {
+         self.dh
+             .create_global::<State, WpFractionalScaleManagerV1, _>(1, ());
+@@ -1024,6 +1035,7 @@
+ simple_global_dispatch!(ZxdgDecorationManagerV1);
+ simple_global_dispatch!(WpViewporter);
+ simple_global_dispatch!(WpFractionalScaleManagerV1);
++simple_global_dispatch!(NiriSatelliteManagerV1);
+ simple_global_dispatch!(ZwpPointerConstraintsV1);
+ 
+ impl Dispatch<ZwpTabletManagerV2, ()> for State {
+@@ -1983,6 +1995,7 @@
+                         role: None,
+                         last_enter_serial: None,
+                         fractional: None,
++                        geometry: None,
+                         viewport: None,
+                         moving: false,
+                         resizing: None,
+@@ -2421,6 +2434,39 @@
+     }
+ }
+ 
++impl Dispatch<NiriSatelliteManagerV1, ()> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &NiriSatelliteManagerV1,
++        request: niri_satellite_manager_v1::Request,
++        _: &(),
++        _: &DisplayHandle,
++        data_init: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        if let niri_satellite_manager_v1::Request::Watch { id, surface } = request {
++            let key = SurfaceId(surface.id().protocol_id());
++            let data = state.surfaces.get_mut(&key).unwrap();
++            assert!(matches!(data.role, Some(SurfaceRole::Toplevel(_))));
++            assert!(data.geometry.replace(data_init.init(id, key)).is_none());
++        }
++    }
++}
++
++impl Dispatch<NiriSatelliteWindowV1, SurfaceId> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &NiriSatelliteWindowV1,
++        _: <NiriSatelliteWindowV1 as Resource>::Request,
++        key: &SurfaceId,
++        _: &DisplayHandle,
++        _: &mut wayland_server::DataInit<'_, Self>,
++    ) {
++        state.surfaces.get_mut(key).unwrap().geometry.take();
++    }
++}
++
+ impl Dispatch<WpFractionalScaleManagerV1, ()> for State {
+     fn request(
+         state: &mut Self,
+--- a/wl_drm/src/lib.rs
++++ b/wl_drm/src/lib.rs
+@@ -16,3 +16,23 @@
+     use wayland_server::{self, protocol::*};
+     wayland_scanner::generate_server_code!("src/drm.xml");
+ }
++
++pub mod satellite_geometry {
++    pub mod client {
++        use wayland_client::{self, protocol::*};
++        pub mod __interfaces {
++            use wayland_client::backend as wayland_backend;
++            use wayland_client::protocol::__interfaces::*;
++            wayland_scanner::generate_interfaces!("../niri-satellite-geometry-v1.xml");
++        }
++        use self::__interfaces::*;
++        wayland_scanner::generate_client_code!("../niri-satellite-geometry-v1.xml");
++    }
++
++    pub mod server {
++        use self::__interfaces::*;
++        pub use super::client::__interfaces;
++        use wayland_server::{self, protocol::*};
++        wayland_scanner::generate_server_code!("../niri-satellite-geometry-v1.xml");
++    }
++}

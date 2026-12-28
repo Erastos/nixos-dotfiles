@@ -1,0 +1,629 @@
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -278,6 +278,7 @@
+     pub layer_shell_state: WlrLayerShellState,
+     pub session_lock_state: SessionLockManagerState,
+     pub foreign_toplevel_state: ForeignToplevelManagerState,
++    pub(crate) satellite_geometry: crate::protocols::satellite::Geometry,
+     pub ext_workspace_state: ExtWorkspaceManagerState,
+     pub screencopy_state: ScreencopyManagerState,
+     pub output_management_state: OutputManagementManagerState,
+@@ -761,6 +762,7 @@
+         // it's good to advance every now and then so the workspace clean-up and animations don't
+         // build up (the 1 second frame callback timer will call this line).
+         self.niri.advance_animations();
++        self.niri.satellite_geometry.refresh(&self.niri);
+ 
+         self.niri.redraw_queued_outputs(&mut self.backend);
+ 
+@@ -2332,6 +2334,7 @@
+             VirtualKeyboardManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
+         let virtual_pointer_state =
+             VirtualPointerManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
++        let satellite_geometry = crate::protocols::satellite::Geometry::new(&display_handle);
+         let foreign_toplevel_state =
+             ForeignToplevelManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
+         let ext_workspace_state =
+@@ -2522,6 +2525,7 @@
+             layer_shell_state,
+             session_lock_state,
+             foreign_toplevel_state,
++            satellite_geometry,
+             ext_workspace_state,
+             output_management_state,
+             screencopy_state,
+@@ -2639,18 +2643,35 @@
+             credentials_unknown,
+         } = client;
+ 
++        let data = self.client_state(restricted, credentials_unknown, false);
++        if let Err(err) = self.display_handle.insert_client(client, data) {
++            warn!("error inserting client: {err}");
++        }
++    }
++
++    fn client_state(
++        &self,
++        restricted: bool,
++        credentials_unknown: bool,
++        satellite: bool,
++    ) -> Arc<ClientState> {
+         let config = self.config.borrow();
+-        let data = Arc::new(ClientState {
++        Arc::new(ClientState {
+             compositor_state: Default::default(),
+             can_view_decoration_globals: config.prefer_no_csd,
+             primary_selection_disabled: config.clipboard.disable_primary,
+             restricted,
+             credentials_unknown,
+-        });
++            satellite,
++        })
++    }
+ 
+-        if let Err(err) = self.display_handle.insert_client(client, data) {
+-            warn!("error inserting client: {err}");
+-        }
++    pub(crate) fn satellite_socket(&mut self) -> std::io::Result<UnixStream> {
++        let (server, child) = UnixStream::pair()?;
++        // SO_PEERCRED on a socketpair would identify Niri, not Satellite.
++        let data = self.client_state(false, true, true);
++        self.display_handle.insert_client(server, data)?;
++        Ok(child)
+     }
+ 
+     #[cfg(feature = "dbus")]
+@@ -6467,6 +6488,7 @@
+ 
+ pub struct ClientState {
+     pub compositor_state: CompositorClientState,
++    pub(crate) satellite: bool,
+     pub can_view_decoration_globals: bool,
+     pub primary_selection_disabled: bool,
+     /// Whether this client is denied from the restricted protocols such as security-context.
+--- a/src/utils/xwayland/satellite.rs
++++ b/src/utils/xwayland/satellite.rs
+@@ -10,7 +10,7 @@
+ use calloop::{Interest, Mode, PostAction, RegistrationToken};
+ use smithay::reexports::rustix::io::{fcntl_setfd, FdFlags};
+ 
+-use crate::niri::State;
++use crate::niri::{Niri, State};
+ use crate::utils::expand_home;
+ use crate::utils::xwayland::X11Connection;
+ 
+@@ -178,8 +178,7 @@
+                     satellite.abstract_token = None;
+ 
+                     debug!("connection to X11 abstract socket; spawning xwayland-satellite");
+-                    let path = state.niri.config.borrow().xwayland_satellite.path.clone();
+-                    spawn(path, satellite);
++                    spawn(&mut state.niri);
+                 }
+                 Ok(PostAction::Remove)
+             })
+@@ -201,8 +200,7 @@
+                 satellite.unix_token = None;
+ 
+                 debug!("connection to X11 unix socket; spawning xwayland-satellite");
+-                let path = state.niri.config.borrow().xwayland_satellite.path.clone();
+-                spawn(path, satellite);
++                spawn(&mut state.niri);
+             }
+             Ok(PostAction::Remove)
+         })
+@@ -210,8 +208,11 @@
+     satellite.unix_token = Some(token);
+ }
+ 
+-fn spawn(path: String, xwl: &Satellite) {
++fn spawn(niri: &mut Niri) {
+     let _span = tracy_client::span!("satellite::spawn");
++    let path = niri.config.borrow().xwayland_satellite.path.clone();
++    let socket = niri.satellite_socket();
++    let xwl = niri.satellite.as_ref().unwrap();
+ 
+     let abstract_fd = xwl
+         .x11
+@@ -235,14 +236,27 @@
+     let mut process = Command::new(&path);
+     process.arg(&xwl.x11.display_name).env_remove("DISPLAY");
+ 
++    // Use a capability, not a PID, executable name or client-provided token.
++    // Unpatched versions ignore the marker and use WAYLAND_DISPLAY as usual.
++    match socket {
++        Ok(stream) => {
++            process
++                .stdin(Stdio::from(OwnedFd::from(stream)))
++                .env("NIRI_SATELLITE_WAYLAND_STDIN", "1");
++        }
++        Err(err) => {
++            warn!("private Satellite connection unavailable: {err}");
++            process
++                .stdin(Stdio::null())
++                .env_remove("NIRI_SATELLITE_WAYLAND_STDIN");
++        }
++    }
++
+     // We don't want it spamming the niri output.
+     process
+         .env_remove("RUST_BACKTRACE")
+         .env_remove("RUST_LIB_BACKTRACE");
+-    process
+-        .stdin(Stdio::null())
+-        .stdout(Stdio::null())
+-        .stderr(Stdio::null());
++    process.stdout(Stdio::null()).stderr(Stdio::null());
+ 
+     unsafe { process.pre_exec(crate::utils::signals::unblock_all) };
+ 
+@@ -307,7 +321,8 @@
+         }
+     };
+ 
+-    // The process spawned, we can drop our fds.
++    // The process spawned, we can drop our fds, including the private socket.
++    drop(process);
+     drop(abstract_fd);
+     drop(unix_fd);
+ 
+--- a/src/protocols/mod.rs
++++ b/src/protocols/mod.rs
+@@ -3,6 +3,7 @@
+ pub mod gamma_control;
+ pub mod mutter_x11_interop;
+ pub mod output_management;
++pub(crate) mod satellite;
+ pub mod screencopy;
+ pub mod virtual_pointer;
+ 
+--- /dev/null
++++ b/src/protocols/satellite.rs
+@@ -0,0 +1,144 @@
++use std::cell::Cell;
++use std::collections::HashMap;
++
++use wayland_server::backend::ClientId;
++use wayland_server::protocol::wl_surface::WlSurface;
++use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
++
++use crate::layout::{for_each_satellite_window, SatellitePlacement};
++use crate::niri::{ClientState, Niri, State};
++use wire::niri_satellite_manager_v1::{NiriSatelliteManagerV1 as Manager, Request};
++use wire::niri_satellite_window_v1::NiriSatelliteWindowV1 as Window;
++
++mod wire {
++    use wayland_server::{self, protocol::*};
++    mod __interfaces {
++        use wayland_server::protocol::__interfaces::*;
++        wayland_scanner::generate_interfaces!("niri-satellite-geometry-v1.xml");
++    }
++    use self::__interfaces::*;
++    wayland_scanner::generate_server_code!("niri-satellite-geometry-v1.xml");
++}
++
++struct Watch {
++    window: Window,
++    last: Cell<Option<SatellitePlacement>>,
++    seen: Cell<bool>,
++}
++
++pub(crate) struct Geometry {
++    watches: HashMap<WlSurface, Watch>,
++}
++
++impl Geometry {
++    pub(crate) fn new(display: &DisplayHandle) -> Self {
++        display.create_global::<State, Manager, _>(1, ());
++        Self {
++            watches: HashMap::new(),
++        }
++    }
++
++    pub(crate) fn refresh(&self, niri: &Niri) {
++        if self.watches.is_empty() {
++            return;
++        }
++        for_each_satellite_window(
++            niri,
++            |s| self.watches.contains_key(s),
++            |surface, p| {
++                let watch = &self.watches[surface];
++                watch.seen.set(true);
++                let last = watch.last.take();
++                if last.as_ref() != Some(&p) {
++                    watch.window.placement(
++                        p.output.name(),
++                        p.output_x,
++                        p.output_y,
++                        p.x,
++                        p.y,
++                        p.logical_width,
++                        p.logical_height,
++                        p.pixel_width,
++                        p.pixel_height,
++                        p.scale_120,
++                        p.parent,
++                        p.flags,
++                    );
++                }
++                watch.last.set(Some(p));
++            },
++        );
++        for watch in self.watches.values() {
++            if !watch.seen.replace(false) && watch.last.take().is_some() {
++                watch.window.unavailable();
++            }
++        }
++    }
++}
++
++impl GlobalDispatch<Manager, ()> for State {
++    fn can_view(client: Client, _: &()) -> bool {
++        client
++            .get_data::<ClientState>()
++            .is_some_and(|state| state.satellite)
++    }
++
++    fn bind(
++        _: &mut Self,
++        _: &DisplayHandle,
++        _: &Client,
++        manager: New<Manager>,
++        _: &(),
++        init: &mut DataInit<'_, Self>,
++    ) {
++        init.init(manager, ());
++    }
++}
++
++impl Dispatch<Manager, ()> for State {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &Manager,
++        request: Request,
++        _: &(),
++        _: &DisplayHandle,
++        init: &mut DataInit<'_, Self>,
++    ) {
++        if let Request::Watch { id, surface } = request {
++            let window = init.init(id, surface.clone());
++            state.niri.satellite_geometry.watches.insert(
++                surface,
++                Watch {
++                    window,
++                    last: Cell::new(None),
++                    seen: Cell::new(false),
++                },
++            );
++        }
++    }
++}
++
++impl Dispatch<Window, WlSurface> for State {
++    fn request(
++        _: &mut Self,
++        _: &Client,
++        _: &Window,
++        _: <Window as Resource>::Request,
++        _: &WlSurface,
++        _: &DisplayHandle,
++        _: &mut DataInit<'_, Self>,
++    ) {
++        // The only request is the destructor. Disconnects take the same path below.
++    }
++
++    fn destroyed(state: &mut Self, _: ClientId, window: &Window, surface: &WlSurface) {
++        let watches = &mut state.niri.satellite_geometry.watches;
++        if watches
++            .get(surface)
++            .is_some_and(|watch| watch.window == *window)
++        {
++            watches.remove(surface);
++        }
++    }
++}
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -54,6 +54,7 @@
+ 
+ pub use self::monitor::MonitorRenderElement;
+ use self::monitor::{Monitor, WorkspaceSwitch};
++pub(crate) use self::satellite::{for_each_satellite_window, SatellitePlacement};
+ use self::workspace::{OutputId, Workspace};
+ use crate::animation::{Animation, Clock};
+ use crate::input::swipe_tracker::SwipeTracker;
+@@ -81,6 +82,7 @@
+ pub mod insert_hint_element;
+ pub mod monitor;
+ pub mod opening_window;
++mod satellite;
+ pub mod scrolling;
+ pub mod shadow;
+ pub mod tab_indicator;
+--- /dev/null
++++ b/src/layout/satellite.rs
+@@ -0,0 +1,150 @@
++use std::iter::zip;
++
++use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
++use smithay::reexports::wayland_server::Resource;
++use smithay::utils::{Logical, Physical, Point, Rectangle};
++
++use super::{InteractiveMoveState, Tile};
++use crate::niri::Niri;
++use crate::window::Mapped;
++
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct SatellitePlacement {
++    pub(crate) output: smithay::output::Output,
++    pub(crate) output_x: i32,
++    pub(crate) output_y: i32,
++    pub(crate) x: i32,
++    pub(crate) y: i32,
++    pub(crate) logical_width: i32,
++    pub(crate) logical_height: i32,
++    pub(crate) pixel_width: i32,
++    pub(crate) pixel_height: i32,
++    pub(crate) scale_120: u32,
++    pub(crate) parent: u32,
++    pub(crate) flags: u32,
++}
++
++pub(crate) fn for_each_satellite_window(
++    niri: &Niri,
++    wants: impl Fn(&WlSurface) -> bool,
++    mut emit: impl FnMut(&WlSurface, SatellitePlacement),
++) {
++    let wants_tile = |tile: &Tile<Mapped>| wants(tile.window().toplevel().wl_surface());
++    for mon in niri.layout.monitors() {
++        let Some(output) = niri.global_space.output_geometry(mon.output()) else {
++            continue;
++        };
++        let viewport = Rectangle::from_size(mon.view_size());
++        let scale = mon.output().current_scale().fractional_scale();
++        let zoom = mon.overview_zoom();
++
++        let mut visit = |tile: &Tile<Mapped>,
++                         pos: Point<f64, Logical>,
++                         origin: Point<f64, Logical>,
++                         clip: Option<Rectangle<f64, Logical>>| {
++            let mapped = tile.window();
++            let toplevel = mapped.toplevel();
++            let surface = toplevel.wl_surface();
++
++            let geometry = mapped.window.geometry();
++            let window_pos = pos + tile.bob_offset() + tile.window_loc();
++            let loc = surface_origin(window_pos, geometry.loc, origin, scale, zoom);
++            // Report committed client dimensions, not the tile or an overview thumbnail.
++            let size = geometry.size.to_f64();
++            let pixels = size.to_physical_precise_round(scale);
++            let visible = clip.is_some_and(|clip| {
++                clip.overlaps(Rectangle::new(
++                    origin + window_pos.upscale(zoom),
++                    size.upscale(zoom),
++                ))
++            });
++            let fullscreen = tile.sizing_mode().is_fullscreen() || mapped.is_windowed_fullscreen();
++            let parent = toplevel
++                .parent()
++                .filter(|p| p.is_alive() && p.id().same_client_as(&surface.id()))
++                .map_or(0, |p| p.id().protocol_id());
++
++            emit(
++                surface,
++                SatellitePlacement {
++                    output: mon.output().clone(),
++                    output_x: output.loc.x,
++                    output_y: output.loc.y,
++                    x: loc.x,
++                    y: loc.y,
++                    logical_width: geometry.size.w,
++                    logical_height: geometry.size.h,
++                    pixel_width: pixels.w,
++                    pixel_height: pixels.h,
++                    scale_120: (scale * 120.).round() as u32,
++                    parent,
++                    flags: u32::from(visible) | (u32::from(fullscreen) << 1),
++                },
++            );
++        };
++
++        // Once detached, the tile is no longer in any workspace. Its own position is
++        // the pivot for overview scaling, rather than the workspace origin.
++        if let Some(InteractiveMoveState::Moving(moving)) = &niri.layout.interactive_move {
++            if &moving.output == mon.output() && wants_tile(&moving.tile) {
++                visit(
++                    &moving.tile,
++                    Point::default(),
++                    moving.tile_render_location(zoom),
++                    Some(viewport),
++                );
++            }
++        }
++
++        // Keep reporting hidden windows. Like Monitor::render_workspaces, crop vertically
++        // at workspace edges but let scrolling columns extend sideways in the overview.
++        for (ws, geo) in zip(&mon.workspaces, mon.workspaces_render_geo()) {
++            let mut bounds = viewport;
++            bounds.loc.y = geo.loc.y;
++            bounds.size.h = geo.size.h;
++            let clip = bounds.intersection(viewport);
++            for (tile, pos, visible) in ws.tiles_with_render_positions() {
++                if wants_tile(tile) {
++                    visit(tile, pos, geo.loc, if visible { clip } else { None });
++                }
++            }
++        }
++    }
++}
++
++fn surface_origin(
++    window_pos: Point<f64, Logical>,
++    geometry_offset: Point<i32, Logical>,
++    origin: Point<f64, Logical>,
++    scale: f64,
++    zoom: f64,
++) -> Point<i32, Physical> {
++    // Mapped::render_normal rounds the surface, not the window geometry. The compositor
++    // then zooms the rendered pixels and translates them to their output position.
++    let surface: Point<i32, Physical> =
++        (window_pos - geometry_offset.to_f64()).to_physical_precise_round(scale);
++    let origin: Point<i32, Physical> = origin.to_physical_precise_round(scale);
++    if zoom == 1. {
++        origin + surface
++    } else {
++        origin + surface.to_f64().upscale(zoom).to_i32_round()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn scrolled_surface_rounds_before_overview_zoom() {
++        let pos = surface_origin(
++            Point::from((-4., 16.)),
++            Point::from((3, 5)),
++            Point::from((80., -20.)),
++            1.25,
++            0.5,
++        );
++        // Surface (-8.75, 13.75) rounds to (-9, 14) before zoom and translation.
++        assert_eq!(pos, Point::from((95, -18)));
++    }
++}
+--- a/src/tests/mod.rs
++++ b/src/tests/mod.rs
+@@ -9,5 +9,6 @@
+ mod fullscreen;
+ mod layer_shell;
+ mod remove_output;
++mod satellite;
+ mod transactions;
+ mod window_opening;
+--- a/src/tests/fixture.rs
++++ b/src/tests/fixture.rs
+@@ -103,7 +103,11 @@
+             credentials_unknown: false,
+         });
+ 
+-        let client = Client::new(sock2);
++        self.connect_client(sock2)
++    }
++
++    pub fn connect_client(&mut self, socket: UnixStream) -> ClientId {
++        let client = Client::new(socket);
+         let id = client.id;
+ 
+         let fd = client.event_loop.as_fd().try_clone_to_owned().unwrap();
+--- /dev/null
++++ b/src/tests/satellite.rs
+@@ -0,0 +1,105 @@
++use std::sync::{Arc, Mutex};
++
++use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
++
++use super::{client::State, Fixture};
++use wire::niri_satellite_manager_v1::NiriSatelliteManagerV1 as Manager;
++use wire::niri_satellite_window_v1::{Event, NiriSatelliteWindowV1 as Window};
++
++mod wire {
++    use wayland_client::{self, protocol::*};
++    mod __interfaces {
++        use wayland_client::protocol::__interfaces::*;
++        wayland_scanner::generate_interfaces!("niri-satellite-geometry-v1.xml");
++    }
++    use self::__interfaces::*;
++    wayland_scanner::generate_client_code!("niri-satellite-geometry-v1.xml");
++}
++
++wayland_client::delegate_noop!(State: Manager);
++type Events = Arc<Mutex<Vec<Event>>>;
++
++impl Dispatch<Window, Events> for State {
++    fn event(
++        _: &mut Self,
++        _: &Window,
++        event: Event,
++        events: &Events,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        events.lock().unwrap().push(event);
++    }
++}
++
++#[test]
++fn private_placement_and_withdrawal() {
++    let mut f = Fixture::new();
++    f.add_output(1, (1920, 1080));
++    let socket = f.niri().satellite_socket().unwrap();
++    let id = f.connect_client(socket);
++    let other = f.add_client();
++    let name = Manager::interface().name;
++    assert!(!f
++        .client(other)
++        .state
++        .globals
++        .iter()
++        .any(|g| g.interface == name));
++
++    let events = Events::default();
++    let client = f.client(id);
++    let global = client
++        .state
++        .globals
++        .iter()
++        .find(|g| g.interface == name)
++        .unwrap();
++    let registry = client.display.get_registry(&client.qh, ());
++    let manager: Manager = registry.bind(global.name, 1, &client.qh, ());
++    let window = client.create_window();
++    let surface = window.surface.clone();
++    let watch = manager.watch(&surface, &window.qh, events.clone());
++    window.commit();
++    f.double_roundtrip(id);
++    let window = f.client(id).window(&surface);
++    window.attach_new_buffer();
++    window.set_size(400, 300);
++    window.ack_last_and_commit();
++    f.double_roundtrip(id);
++    f.niri_complete_animations();
++    f.double_roundtrip(id);
++    let Event::Placement {
++        x,
++        y,
++        logical_width,
++        logical_height,
++        pixel_width,
++        pixel_height,
++        scale_120,
++        flags,
++        ..
++    } = events.lock().unwrap().pop().unwrap()
++    else {
++        panic!("no placement")
++    };
++    assert!(x > 0 && y > 0);
++    assert_eq!((logical_width, logical_height), (400, 300));
++    assert_eq!((pixel_width, pixel_height, scale_120), (400, 300, 120));
++    assert_eq!(flags, 1);
++    events.lock().unwrap().clear();
++    f.double_roundtrip(id);
++    assert!(events.lock().unwrap().is_empty());
++
++    let window = f.client(id).window(&surface);
++    window.attach_null();
++    window.commit();
++    f.double_roundtrip(id);
++    assert!(matches!(
++        events.lock().unwrap().as_slice(),
++        [Event::Unavailable]
++    ));
++    watch.destroy();
++    manager.destroy();
++    f.roundtrip(id);
++}

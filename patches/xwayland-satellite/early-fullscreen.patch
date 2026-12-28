@@ -1,0 +1,148 @@
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -129,6 +129,7 @@
+ #[derive(Debug)]
+ struct WindowData {
+     mapped: bool,
++    pending_fullscreen: Option<bool>,
+     attrs: WindowAttributes,
+     output_offset: WindowOutputOffset,
+     activation_token: Option<String>,
+@@ -138,6 +139,7 @@
+     fn new(override_redirect: bool, dims: WindowDims, activation_token: Option<String>) -> Self {
+         Self {
+             mapped: false,
++            pending_fullscreen: None,
+             attrs: WindowAttributes {
+                 role: WindowRole::new_basic(override_redirect),
+                 override_redirect,
+@@ -1180,6 +1182,7 @@
+                 self.last_hovered.take();
+             }
+             win.mapped = false;
++            win.pending_fullscreen = None;
+         }
+ 
+         if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity.unwrap()) {
+@@ -1204,8 +1207,16 @@
+             return;
+         };
+ 
++        use crate::xstate::SetState;
+         let Some(role) = data.get::<&SurfaceRole>() else {
+-            warn!("Tried to set window without role fullscreen: {window:?}");
++            // X11 can request fullscreen before Xwayland associates the wl_surface.
++            // Once the role exists, toggles use compositor state again.
++            let mut win = data.get::<&mut WindowData>().unwrap();
++            win.pending_fullscreen = Some(match state {
++                SetState::Add => true,
++                SetState::Remove => false,
++                SetState::Toggle => !win.pending_fullscreen.unwrap_or(false),
++            });
+             return;
+         };
+ 
+@@ -1214,7 +1225,6 @@
+             return;
+         };
+ 
+-        use crate::xstate::SetState;
+         match state {
+             SetState::Add => toplevel.toplevel.set_fullscreen(None),
+             SetState::Remove => toplevel.toplevel.unset_fullscreen(),
+@@ -1401,7 +1411,7 @@
+     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
+         let xdg_surface;
+         let mut popup_for = None;
+-        let mut fullscreen = false;
++        let fullscreen;
+         let splash;
+ 
+         {
+@@ -1412,20 +1422,20 @@
+ 
+             xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
+ 
+-            let window_data = data.get::<&WindowData>().unwrap();
+-            if window_data.attrs.role.is_popup() {
++            let mut window_data = data.get::<&mut WindowData>().unwrap();
++            let dims = window_data.attrs.dims;
++            fullscreen = window_data.pending_fullscreen.take().unwrap_or_else(|| {
++                self.world
++                    .query::<&OutputDimensions>()
++                    .iter()
++                    .any(|(_, out)| {
++                        out.width == i32::from(dims.width) && out.height == i32::from(dims.height)
++                    })
++            });
++            if !fullscreen && window_data.attrs.role.is_popup() {
+                 popup_for = self.last_hovered.or(self.last_focused_toplevel);
+             }
+             splash = window_data.attrs.role == WindowRole::Splash;
+-
+-            let (width, height) = (window_data.attrs.dims.width, window_data.attrs.dims.height);
+-            for (_, dimensions) in self.world.query::<&OutputDimensions>().iter() {
+-                if dimensions.width == width as i32 && dimensions.height == height as i32 {
+-                    fullscreen = true;
+-                    popup_for = None;
+-                    break;
+-                }
+-            }
+         }
+ 
+         let (role, is_toplevel) = if let Some(parent) = popup_for {
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -2375,6 +2375,52 @@
+ }
+ 
+ #[test]
++fn fullscreen_before_surface_association() {
++    use SetState::{Add, Remove, Toggle};
++    for (actions, size, expected) in [
++        (&[Add][..], 64, true),
++        (&[Toggle][..], 64, true),
++        (&[Add, Toggle][..], 1000, false),
++        (&[Add, Remove][..], 1000, false),
++        (&[Remove, Toggle][..], 64, true),
++    ] {
++        let (mut f, comp) = TestFixture::new_with_compositor();
++        f.new_output(0, 0); // 1000x1000: explicit cancellation must beat size inference.
++        f.run();
++        let win = Window::new(1);
++        let (_buffer, surface) = comp.create_surface();
++        let dims = WindowDims {
++            width: size,
++            height: size,
++            ..Default::default()
++        };
++        f.new_window(
++            win,
++            false,
++            WindowData {
++                mapped: true,
++                dims,
++                fullscreen: false,
++            },
++        );
++        f.satellite.map_window(win);
++        for &action in actions {
++            f.satellite.set_fullscreen(win, action);
++        }
++        f.associate_window(&comp, win, &surface.obj);
++        f.run();
++        f.run();
++        let id = f.check_new_surface();
++        let top = f.testwl.get_surface_data(id).unwrap().toplevel();
++        assert_eq!(
++            top.states.contains(&xdg_toplevel::State::Fullscreen),
++            expected,
++            "{actions:?}"
++        );
++    }
++}
++
++#[test]
+ fn fullscreen_heuristic() {
+     let (mut f, comp) = TestFixture::new_with_compositor();
+     let (_, output) = f.new_output(0, 0);

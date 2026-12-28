@@ -1,0 +1,486 @@
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -112,9 +112,21 @@
+     group: Option<x::Window>,
+     decorations: Option<Decorations>,
+     transient_for: Option<x::Window>,
++    dialog: bool,
++    pid: Option<u32>,
+ }
+ 
+ impl WindowAttributes {
++    fn related_to(&self, other: &Self) -> bool {
++        if let (Some(a), Some(b)) = (self.group, other.group) {
++            return a == b;
++        }
++        if let (Some(a), Some(b)) = (&self.class, &other.class) {
++            return !a.is_empty() && a == b;
++        }
++        self.pid.is_some() && self.pid == other.pid
++    }
++
+     fn require_wm_focus(&self) -> bool {
+         !self.override_redirect && (self.has_take_focus || self.accepts_input)
+     }
+@@ -133,21 +145,30 @@
+     attrs: WindowAttributes,
+     output_offset: WindowOutputOffset,
+     activation_token: Option<String>,
++    // For popups, the root toplevel; for dialogs, the resolved transient parent.
++    owner: Option<Entity>,
+ }
+ 
+ impl WindowData {
+-    fn new(override_redirect: bool, dims: WindowDims, activation_token: Option<String>) -> Self {
++    fn new(
++        override_redirect: bool,
++        dims: WindowDims,
++        activation_token: Option<String>,
++        pid: Option<u32>,
++    ) -> Self {
+         Self {
+             mapped: false,
+             pending_fullscreen: None,
+             attrs: WindowAttributes {
+                 role: WindowRole::new_basic(override_redirect),
++                pid,
+                 override_redirect,
+                 dims,
+                 ..Default::default()
+             },
+             output_offset: WindowOutputOffset::default(),
+             activation_token,
++            owner: None,
+         }
+     }
+ 
+@@ -894,7 +915,7 @@
+ 
+         let id = self.world.spawn((
+             window,
+-            WindowData::new(override_redirect, dims, activation_token),
++            WindowData::new(override_redirect, dims, activation_token, pid),
+         ));
+ 
+         self.windows.insert(window, id);
+@@ -1238,7 +1259,7 @@
+         }
+     }
+ 
+-    pub fn set_transient_for(&mut self, window: x::Window, parent: x::Window) {
++    pub fn set_parent_hints(&mut self, window: x::Window, parent: Option<x::Window>, dialog: bool) {
+         let Some(mut win) = self
+             .windows
+             .get(&window)
+@@ -1249,7 +1270,8 @@
+             return;
+         };
+ 
+-        win.attrs.transient_for = Some(parent);
++        win.attrs.transient_for = parent;
++        win.attrs.dialog = dialog;
+     }
+ 
+     pub fn activate_window(&mut self, window: x::Window) {
+@@ -1406,6 +1428,65 @@
+         }
+     }
+ 
++    fn resolve_parent(
++        &self,
++        child: Entity,
++        attrs: &WindowAttributes,
++        popup: bool,
++    ) -> Option<x::Window> {
++        if !popup && !attrs.dialog && attrs.transient_for.is_none() {
++            return None;
++        }
++
++        let candidate = |window: x::Window, allow_popup: bool| {
++            let id = *self.windows.get(&window)?;
++            if id == child {
++                return None;
++            }
++            let role = self.world.get::<&SurfaceRole>(id).ok()?;
++            if !matches!(&*role, SurfaceRole::Toplevel(Some(_)))
++                && !(allow_popup && matches!(&*role, SurfaceRole::Popup(Some(_))))
++            {
++                return None;
++            }
++            self.world.get::<&WindowData>(id).ok().filter(|w| w.mapped)
++        };
++        if let Some(parent) = attrs.transient_for {
++            if candidate(parent, popup).is_some() {
++                return Some(parent);
++            }
++        }
++        let nearby = [self.last_hovered, self.last_focused_toplevel]
++            .into_iter()
++            .flatten();
++        if let Some(group) = attrs.group {
++            if candidate(group, false).is_some() {
++                return Some(group);
++            }
++            // WM_CLIENT_LEADER is often an unmapped bookkeeping window.
++            let in_group =
++                |w: &x::Window| candidate(*w, false).is_some_and(|p| p.attrs.group == Some(group));
++            if let Some(w) = nearby.clone().find(in_group) {
++                return Some(w);
++            }
++            let mut members = self.windows.keys().copied().filter(in_group);
++            if let Some(only) = members.next() {
++                return members.next().is_none().then_some(only);
++            }
++        }
++
++        // Old override-redirect menus can carry no identity at all. Don't use
++        // that fallback for a stale explicit parent or conflicting identities.
++        let anonymous = popup
++            && attrs.transient_for.is_none()
++            && attrs.group.is_none()
++            && attrs.pid.is_none()
++            && attrs.class.is_none();
++        nearby
++            .into_iter()
++            .find(|w| candidate(*w, false).is_some_and(|p| anonymous || attrs.related_to(&p.attrs)))
++    }
++
+     /// Creates the appropriate xdg role (toplevel or popup) for the given window.
+     /// Returns `true` if the created window is a toplevel.
+     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
+@@ -1432,9 +1513,26 @@
+                         out.width == i32::from(dims.width) && out.height == i32::from(dims.height)
+                     })
+             });
+-            if !fullscreen && window_data.attrs.role.is_popup() {
+-                popup_for = self.last_hovered.or(self.last_focused_toplevel);
++            let popup = !fullscreen && window_data.attrs.role.is_popup();
++            let parent = self.resolve_parent(entity, &window_data.attrs, popup);
++            if popup {
++                popup_for = parent;
+             }
++            window_data.owner = parent.map(|w| {
++                let id = self.windows[&w];
++                if matches!(
++                    self.world.get::<&SurfaceRole>(id).as_deref(),
++                    Ok(SurfaceRole::Popup(_))
++                ) {
++                    self.world
++                        .get::<&WindowData>(id)
++                        .unwrap()
++                        .owner
++                        .unwrap_or(id)
++                } else {
++                    id
++                }
++            });
+             splash = window_data.attrs.role == WindowRole::Splash;
+         }
+ 
+@@ -1562,25 +1660,11 @@
+             activation_state.activate::<Self>(&surface, token);
+         }
+ 
+-        if let Some(parent) = window.attrs.transient_for {
+-            // TODO: handle transient_for window not being mapped/not a toplevel
+-            'b: {
+-                let Some(parent_id) = self.windows.get(&parent).copied() else {
+-                    warn!(
+-                        "Window {:?} is marked transient for unknown window {:?}",
+-                        *self.world.get::<&x::Window>(entity).unwrap(),
+-                        parent
+-                    );
+-                    break 'b;
+-                };
+-
+-                let role = self.world.get::<&SurfaceRole>(parent_id);
+-                let Ok(SurfaceRole::Toplevel(Some(parent_toplevel))) = role.as_deref() else {
+-                    warn!("Window {parent:?} was not an active toplevel, not setting as parent");
+-                    break 'b;
+-                };
+-
+-                toplevel.set_parent(Some(&parent_toplevel.toplevel));
++        if let Some(parent) = window.owner {
++            if let Ok(SurfaceRole::Toplevel(Some(data))) =
++                self.world.get::<&SurfaceRole>(parent).as_deref()
++            {
++                toplevel.set_parent(Some(&data.toplevel));
+             }
+         }
+ 
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -2830,6 +2830,69 @@
+ }
+ 
+ #[test]
++fn transient_for_group_and_unrelated_dialog() {
++    for (group, class, expected) in [
++        (Some(Window::new(7)), "helper", Some(1)),
++        (None, "game", Some(2)),
++        (None, "other", None),
++    ] {
++        let (mut f, comp) = TestFixture::new_with_compositor();
++        let first = Window::new(1);
++        let (_, id1) = f.create_toplevel(&comp, first);
++        f.satellite.set_win_hints(
++            first,
++            crate::xstate::WmHints {
++                window_group: Some(Window::new(7)),
++                accepts_input: true,
++            },
++        );
++        let second = Window::new(2);
++        let (_, id2) = f.create_toplevel(&comp, second);
++        f.satellite.set_win_class(second, "game".into());
++
++        let child = Window::new(3);
++        let (buffer, surface) = comp.create_surface();
++        f.new_window(
++            child,
++            false,
++            WindowData {
++                dims: WindowDims {
++                    width: 80,
++                    height: 60,
++                    ..Default::default()
++                },
++                ..Default::default()
++            },
++        );
++        f.satellite.set_win_class(child, class.into());
++        f.satellite.set_win_hints(
++            child,
++            crate::xstate::WmHints {
++                window_group: group,
++                accepts_input: true,
++            },
++        );
++        f.satellite
++            .set_parent_hints(child, Some(Window::new(99)), true);
++        f.map_window(&comp, child, &surface.obj, &buffer);
++        f.run();
++        let id = f.check_new_surface();
++        let parent = expected.map(|n| {
++            f.testwl
++                .get_surface_data(if n == 1 { id1 } else { id2 })
++                .unwrap()
++                .toplevel()
++                .toplevel
++                .clone()
++        });
++        assert_eq!(
++            f.testwl.get_surface_data(id).unwrap().toplevel().parent,
++            parent
++        );
++    }
++}
++
++#[test]
+ fn transient_for_toplevel() {
+     let (mut f, comp) = TestFixture::new_with_compositor();
+     let toplevel = Window::new(1);
+@@ -2851,7 +2914,8 @@
+         },
+     );
+ 
+-    f.satellite.set_transient_for(sub_toplevel, toplevel);
++    f.satellite
++        .set_parent_hints(sub_toplevel, Some(toplevel), false);
+     f.map_window(&comp, sub_toplevel, &surface.obj, &buffer);
+     f.run();
+     let id = f.check_new_surface();
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -686,12 +686,9 @@
+             server_state.set_win_decorations(window, decorations);
+         }
+ 
+-        let wm_hints = self.get_wm_hints(window)?;
+-        if let Some(hints) = wm_hints {
+-            server_state.set_win_hints(window, hints);
+-        }
++        server_state.set_win_hints(window, self.get_wm_hints(window)?);
+ 
+-        let transient_for = self.get_transient_for(window)?;
++        let transient_for = self.window_property(window, self.atoms.wm_transient_for)?;
+         let override_redirect = self.get_override_redirect(window)?;
+         server_state.set_override_redirect(window, override_redirect);
+ 
+@@ -716,9 +713,11 @@
+             );
+         }
+         server_state.set_window_role(window, role);
+-        if let Some(parent) = transient_for.and_then(|t| (!role.is_popup()).then_some(t)) {
+-            server_state.set_transient_for(window, parent);
+-        }
++        server_state.set_parent_hints(
++            window,
++            transient_for,
++            heuristics.window_types.contains(&self.window_atoms.dialog),
++        );
+ 
+         Ok(())
+     }
+@@ -782,7 +781,7 @@
+         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+     }
+ 
+-    fn get_wm_hints(&self, window: x::Window) -> XResult<Option<WmHints>> {
++    fn get_wm_hints(&self, window: x::Window) -> XResult<WmHints> {
+         let cookie = self.get_property_cookie(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, 9);
+         let resolver = |reply: x::GetPropertyReply| {
+             let data: &[u32] = reply.value();
+@@ -790,7 +789,13 @@
+             trace!("wm hints: {hints:?}");
+             hints
+         };
+-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
++        let mut hints = PropertyCookieWrapper::new(&self.connection, cookie)
++            .resolve(resolver)?
++            .unwrap_or_default();
++        if hints.window_group.is_none_or(|w| w == x::WINDOW_NONE) {
++            hints.window_group = self.window_property(window, self.atoms.client_leader)?;
++        }
++        Ok(hints)
+     }
+ 
+     fn get_protocols(&self, window: x::Window) -> XResult<Option<Vec<x::Atom>>> {
+@@ -825,10 +830,15 @@
+         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+     }
+ 
+-    fn get_transient_for(&self, window: x::Window) -> XResult<Option<x::Window>> {
+-        let cookie =
+-            self.get_property_cookie(window, self.atoms.wm_transient_for, x::ATOM_WINDOW, 1);
+-        let resolver = |reply: x::GetPropertyReply| reply.value::<x::Window>().first().copied();
++    fn window_property(&self, window: x::Window, atom: x::Atom) -> XResult<Option<x::Window>> {
++        let cookie = self.get_property_cookie(window, atom, x::ATOM_WINDOW, 1);
++        let resolver = |reply: x::GetPropertyReply| {
++            reply
++                .value::<x::Window>()
++                .first()
++                .copied()
++                .filter(|w| *w != x::WINDOW_NONE)
++        };
+         PropertyCookieWrapper::new(&self.connection, cookie)
+             .resolve(resolver)
+             .map(Option::flatten)
+@@ -876,6 +886,11 @@
+         if self.handle_selection_property_change(&event) {
+             return;
+         }
++        if event.atom() == x::ATOM_WM_HINTS || event.atom() == self.atoms.client_leader {
++            let hints = unwrap_or_skip_bad_window_ret!(self.get_wm_hints(event.window()));
++            server_state.set_win_hints(event.window(), hints);
++            return;
++        }
+         if event.state() == x::Property::Delete {
+             debug!(
+                 "ignoring delete for property {:?}",
+@@ -887,10 +902,6 @@
+         let window = event.window();
+ 
+         match event.atom() {
+-            x if x == x::ATOM_WM_HINTS => {
+-                let hints = unwrap_or_skip_bad_window_ret!(self.get_wm_hints(window)).unwrap();
+-                server_state.set_win_hints(window, hints);
+-            }
+             x if x == x::ATOM_WM_NORMAL_HINTS => {
+                 let hints = unwrap_or_skip_bad_window_ret!(self.get_wm_size_hints(window)).unwrap();
+                 server_state.set_size_hints(window, hints);
+@@ -936,6 +947,7 @@
+         wm_take_focus => b"WM_TAKE_FOCUS" only_if_exists = false,
+         wm_delete_window => b"WM_DELETE_WINDOW" only_if_exists = false,
+         wm_transient_for => b"WM_TRANSIENT_FOR" only_if_exists = false,
++        client_leader => b"WM_CLIENT_LEADER" only_if_exists = false,
+         wm_state => b"WM_STATE" only_if_exists = false,
+         wm_s0 => b"WM_S0" only_if_exists = false,
+         net_wm_cm_s0 => b"_NET_WM_CM_S0" only_if_exists = false,
+--- a/tests/integration.rs
++++ b/tests/integration.rs
+@@ -383,6 +383,7 @@
+         xsettings_setting => b"_XSETTINGS_SETTINGS",
+         resource_manager => b"RESOURCE_MANAGER",
+         moveresize => b"_NET_WM_MOVERESIZE",
++        client_leader => b"WM_CLIENT_LEADER",
+     }
+ }
+ 
+@@ -1844,6 +1845,76 @@
+ }
+ 
+ #[test]
++fn popup_unmapped_client_leader_uses_group_member() {
++    let mut f = Fixture::new();
++    let mut conn = Connection::new(&f.display);
++    let leader = conn.new_window(conn.root, 0, 0, 1, 1, false);
++    let parent = conn.new_window(conn.root, 0, 0, 400, 300, false);
++    let other = conn.new_window(conn.root, 0, 0, 500, 400, false);
++    let child = conn.new_window(conn.root, 10, 10, 90, 60, false);
++    for window in [parent, child] {
++        conn.set_property(window, x::ATOM_WINDOW, conn.atoms.client_leader, &[leader]);
++    }
++    conn.set_property(
++        child,
++        x::ATOM_ATOM,
++        conn.atoms.win_type,
++        &[conn.atoms.win_type_menu],
++    );
++    conn.set_property(
++        child,
++        x::ATOM_WM_HINTS,
++        x::ATOM_WM_HINTS,
++        &[1u32, 1, 0, 0, 0, 0, 0, 0, 0],
++    );
++    let first = f.map_as_toplevel(&mut conn, parent);
++    f.map_as_toplevel(&mut conn, other);
++    let popup = f.map_as_popup(&mut conn, child);
++    assert_eq!(
++        f.testwl.get_surface_data(popup).unwrap().popup().parent,
++        f.testwl.get_surface_data(first).unwrap().xdg().surface
++    );
++    assert_eq!(conn.get_reply(&x::GetInputFocus {}).focus(), other);
++}
++
++#[test]
++fn popup_transient_beats_unrelated_focus() {
++    let mut f = Fixture::new();
++    let mut a = Connection::new(&f.display);
++    let mut b = Connection::new(&f.display);
++    let parent = a.new_window(a.root, 0, 0, 400, 300, false);
++    let first = f.map_as_toplevel(&mut a, parent);
++    let other = b.new_window(b.root, 0, 0, 500, 400, false);
++    f.map_as_toplevel(&mut b, other);
++    let child = a.new_window(a.root, 10, 10, 260, 160, false);
++    a.set_property(child, x::ATOM_WINDOW, a.atoms.transient_for, &[parent]);
++    a.set_property(
++        child,
++        x::ATOM_ATOM,
++        a.atoms.win_type,
++        &[a.atoms.win_type_utility],
++    );
++    a.set_property(
++        child,
++        a.atoms.motif_wm_hints,
++        a.atoms.motif_wm_hints,
++        &[2u32, 0, 0, 0, 0],
++    );
++    let flags = (WmSizeHintsFlags::ProgramMaxSize | WmSizeHintsFlags::ProgramMinSize).bits();
++    a.set_property(
++        child,
++        x::ATOM_WM_SIZE_HINTS,
++        x::ATOM_WM_NORMAL_HINTS,
++        &[flags, 0, 0, 0, 0, 260, 160, 260, 160],
++    );
++    let popup = f.map_as_popup(&mut a, child);
++    assert_eq!(
++        f.testwl.get_surface_data(popup).unwrap().popup().parent,
++        f.testwl.get_surface_data(first).unwrap().xdg().surface
++    );
++}
++
++#[test]
+ fn popup_done() {
+     let mut f = Fixture::new();
+     let mut conn = Connection::new(&f.display);

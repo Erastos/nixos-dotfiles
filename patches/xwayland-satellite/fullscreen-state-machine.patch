@@ -1,0 +1,708 @@
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -138,10 +138,71 @@
+     y: i32,
+ }
+ 
++#[derive(Debug, Default)]
++struct Fullscreen {
++    // An unsent X request, including an explicit cancellation of size inference.
++    intent: Option<bool>,
++    // xdg-shell has no request IDs. Serialize requests and coalesce newer intent.
++    pending: Option<bool>,
++    confirmed: bool,
++    // An initial _NET_WM_STATE hint can differ from the first configure.
++    advertised: bool,
++}
++
++impl Fullscreen {
++    fn request(&mut self, action: crate::xstate::SetState) {
++        use crate::xstate::SetState;
++        let target = match action {
++            SetState::Add => true,
++            SetState::Remove => false,
++            SetState::Toggle => !self.intent.or(self.pending).unwrap_or(self.confirmed),
++        };
++        self.intent = (self.pending != Some(target)).then_some(target);
++    }
++
++    fn send(&mut self, toplevel: &XdgToplevel) {
++        if self.pending.is_some() {
++            return;
++        }
++        let Some(target) = self.intent.take() else {
++            return;
++        };
++        if target == self.confirmed {
++            return;
++        }
++        if target {
++            toplevel.set_fullscreen(None);
++        } else {
++            toplevel.unset_fullscreen();
++        }
++        self.pending = Some(target);
++    }
++
++    fn configure(
++        &mut self,
++        toplevel: &mut ToplevelData,
++        window: x::Window,
++        x: &mut impl XConnection,
++    ) {
++        // Even an unchanged state resolves a request: the compositor can refuse it.
++        // Only a newer X request is allowed to override the result.
++        self.pending = None;
++        self.confirmed = toplevel.configure_fullscreen;
++        if self.advertised != self.confirmed {
++            x.set_fullscreen(window, self.confirmed);
++            self.advertised = self.confirmed;
++        }
++        if let Some(decorations) = toplevel.decoration.satellite.as_mut() {
++            decorations.handle_fullscreen(self.confirmed);
++        }
++        self.send(&toplevel.toplevel);
++    }
++}
++
+ #[derive(Debug)]
+ struct WindowData {
+     mapped: bool,
+-    pending_fullscreen: Option<bool>,
++    fullscreen: Fullscreen,
+     attrs: WindowAttributes,
+     output_offset: WindowOutputOffset,
+     // For popups, the root toplevel; for dialogs, the resolved transient parent.
+@@ -152,7 +213,7 @@
+     fn new(override_redirect: bool, dims: WindowDims, pid: Option<u32>) -> Self {
+         Self {
+             mapped: false,
+-            pending_fullscreen: None,
++            fullscreen: Fullscreen::default(),
+             attrs: WindowAttributes {
+                 role: WindowRole::new_basic(override_redirect),
+                 pid,
+@@ -255,7 +316,7 @@
+ struct ToplevelData {
+     toplevel: XdgToplevel,
+     xdg: XdgSurfaceData,
+-    fullscreen: bool,
++    configure_fullscreen: bool,
+     decoration: decoration::DecorationsData,
+ }
+ 
+@@ -837,6 +898,40 @@
+         }
+     }
+ 
++    pub fn unmap_window(&mut self, window: x::Window) {
++        let state = &mut self.inner;
++        let Some(&entity) = state.windows.get(&window) else {
++            return;
++        };
++        {
++            let Ok(mut win) = state.world.get::<&mut WindowData>(entity) else {
++                return;
++            };
++            if !win.mapped {
++                return;
++            }
++            debug!("unmapping {window:?}");
++
++            if state.last_focused_toplevel == Some(window) {
++                state.last_focused_toplevel.take();
++            }
++            if state.last_hovered == Some(window) {
++                state.last_hovered.take();
++            }
++            if state.keyboard_owner == Some(entity) {
++                state.keyboard_owner = None;
++            }
++            win.mapped = false;
++            if std::mem::take(&mut win.fullscreen).advertised {
++                self.connection.set_fullscreen(window, false);
++            }
++        }
++
++        if let Ok(mut role) = state.world.remove_one::<SurfaceRole>(entity) {
++            role.destroy();
++        }
++    }
++
+     fn close_x_window(&mut self, window: x::Window) {
+         debug!("sending close request to {window:?}");
+         self.connection.close_window(window);
+@@ -1168,7 +1263,7 @@
+         }
+     }
+ 
+-    pub fn map_window(&mut self, window: x::Window) {
++    pub fn map_window(&mut self, window: x::Window, initial_fullscreen: bool) {
+         debug!("mapping {window:?}");
+ 
+         let Some(mut win) = self
+@@ -1183,44 +1278,17 @@
+         };
+ 
+         win.mapped = true;
+-    }
+-
+-    pub fn unmap_window(&mut self, window: x::Window) {
+-        let entity = self.windows.get(&window).copied();
+-
+-        {
+-            let Some(data) = entity.and_then(|id| self.world.entity(id).ok()) else {
+-                return;
+-            };
+-
+-            let mut win = data.get::<&mut WindowData>().unwrap();
+-            if !win.mapped {
+-                return;
+-            }
+-            debug!("unmapping {window:?}");
+-
+-            if matches!(self.last_focused_toplevel, Some(x) if x == window) {
+-                self.last_focused_toplevel.take();
+-            }
+-            if self.last_hovered == Some(window) {
+-                self.last_hovered.take();
+-            }
+-            if self.keyboard_owner == entity {
+-                self.keyboard_owner = None;
+-            }
+-            win.mapped = false;
+-            win.pending_fullscreen = None;
++        win.fullscreen.advertised = initial_fullscreen;
++        if initial_fullscreen {
++            win.fullscreen.intent.get_or_insert(true);
+         }
+-
+-        if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity.unwrap()) {
+-            role.destroy();
+-        }
+     }
+ 
+-    /// Returns the window to restore focus to when the active window is unmapped.
+-    /// If a toplevel was previously focused, returns it; otherwise returns `WINDOW_NONE`.
++    /// Restore a popup's focus only while its toplevel still owns the keyboard.
+     pub fn focus_restore_target(&self) -> x::Window {
+-        self.last_focused_toplevel.unwrap_or(x::WINDOW_NONE)
++        self.keyboard_owner
++            .and_then(|id| self.world.get::<&x::Window>(id).ok().map(|w| *w))
++            .unwrap_or(x::WINDOW_NONE)
+     }
+ 
+     pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
+@@ -1234,34 +1302,20 @@
+             return;
+         };
+ 
+-        use crate::xstate::SetState;
++        let mut win = data.get::<&mut WindowData>().unwrap();
+         let Some(role) = data.get::<&SurfaceRole>() else {
+             // X11 can request fullscreen before Xwayland associates the wl_surface.
+-            // Once the role exists, toggles use compositor state again.
+-            let mut win = data.get::<&mut WindowData>().unwrap();
+-            win.pending_fullscreen = Some(match state {
+-                SetState::Add => true,
+-                SetState::Remove => false,
+-                SetState::Toggle => !win.pending_fullscreen.unwrap_or(false),
+-            });
++            win.fullscreen.request(state);
+             return;
+         };
+-
+         let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
+             warn!("Tried to set an unmapped toplevel or non toplevel fullscreen: {window:?}");
+             return;
+         };
+ 
+-        match state {
+-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
+-            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
+-            SetState::Toggle => {
+-                if toplevel.fullscreen {
+-                    toplevel.toplevel.unset_fullscreen()
+-                } else {
+-                    toplevel.toplevel.set_fullscreen(None)
+-                }
+-            }
++        win.fullscreen.request(state);
++        if toplevel.xdg.configured {
++            win.fullscreen.send(&toplevel.toplevel);
+         }
+     }
+ 
+@@ -1590,7 +1644,7 @@
+             xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
+ 
+             let dims = window_data.attrs.dims;
+-            fullscreen = window_data.pending_fullscreen.take().unwrap_or_else(|| {
++            fullscreen = *window_data.fullscreen.intent.get_or_insert_with(|| {
+                 self.world
+                     .query::<&OutputDimensions>()
+                     .iter()
+@@ -1626,6 +1680,11 @@
+             (SurfaceRole::Popup(Some(data)), false)
+         } else {
+             let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
++            self.world
++                .get::<&mut WindowData>(entity)
++                .unwrap()
++                .fullscreen
++                .send(&data.toplevel);
+             (SurfaceRole::Toplevel(Some(data)), true)
+         };
+ 
+@@ -1702,10 +1761,6 @@
+             toplevel.set_title(title.name().to_string());
+         }
+ 
+-        if fullscreen {
+-            toplevel.set_fullscreen(None);
+-        }
+-
+         let wl_decoration = self.decoration_manager.as_ref().map(|decoration_manager| {
+             let decoration =
+                 decoration_manager.get_toplevel_decoration(&toplevel, &self.qh, entity);
+@@ -1760,7 +1815,7 @@
+                 pending: None,
+             },
+             toplevel,
+-            fullscreen: false,
++            configure_fullscreen: false,
+             decoration: DecorationsData {
+                 wl: wl_decoration,
+                 satellite: sat_decoration,
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -275,20 +275,29 @@
+         target: Entity,
+         state: &mut ServerState<C>,
+     ) {
++        let connection = &mut state.connection;
+         let state = &mut state.inner;
+         let xdg_surface::Event::Configure { serial } = event else {
+             unreachable!();
+         };
+ 
+         let data = state.world.entity(target).unwrap();
+-        let mut xdg = hecs::RefMut::map(data.get::<&mut SurfaceRole>().unwrap(), |r| {
+-            r.xdg_mut().unwrap()
+-        });
++        let Some(mut role) = data.get::<&mut SurfaceRole>() else {
++            return; // Unmapped while the configure was queued.
++        };
++        let xdg = role.xdg_mut().unwrap();
+         xdg.surface.ack_configure(serial);
+         xdg.configured = true;
+ 
+         let pending = xdg.pending.take();
+-        drop(xdg);
++        if let (Some(_), SurfaceRole::Toplevel(Some(toplevel))) = (&pending, &mut *role) {
++            let window = *data.get::<&x::Window>().unwrap();
++            data.get::<&mut WindowData>()
++                .unwrap()
++                .fullscreen
++                .configure(toplevel, window, connection);
++        }
++        drop(role);
+ 
+         if let Some(pending) = pending {
+             let mut query = data.query::<(
+@@ -385,23 +394,17 @@
+                     data.get::<&WlSurface>().unwrap().id()
+                 );
+ 
+-                let mut role = data.get::<&mut SurfaceRole>().unwrap();
+-                if let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role {
+-                    let prev_fs = toplevel.fullscreen;
+-                    toplevel.fullscreen =
+-                        states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
+-                    if toplevel.fullscreen != prev_fs {
+-                        state.connection.set_fullscreen(
+-                            *data.get::<&x::Window>().unwrap(),
+-                            toplevel.fullscreen,
+-                        );
+-                        if let Some(decorations) = toplevel.decoration.satellite.as_mut() {
+-                            decorations.handle_fullscreen(toplevel.fullscreen);
+-                        }
+-                    }
++                let Some(mut role) = data.get::<&mut SurfaceRole>() else {
++                    return;
+                 };
+-
+-                role.xdg_mut().unwrap().pending = Some(PendingSurfaceState {
++                let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role else {
++                    return;
++                };
++                // State is a native-endian uint32 array. Latch the last event in
++                // the configure sequence until xdg_surface.configure arrives.
++                let fullscreen = u32::from(xdg_toplevel::State::Fullscreen).to_ne_bytes();
++                toplevel.configure_fullscreen = states.chunks_exact(4).any(|s| s == fullscreen);
++                toplevel.xdg.pending = Some(PendingSurfaceState {
+                     width,
+                     height,
+                     ..Default::default()
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -657,7 +657,8 @@
+         surface: &WlSurface,
+         buffer: &TestObject<WlBuffer>,
+     ) {
+-        self.satellite.map_window(window);
++        let fullscreen = self.connection().window(window).fullscreen;
++        self.satellite.map_window(window, fullscreen);
+         self.associate_window(comp, window, surface);
+         self.run();
+         surface
+@@ -1349,7 +1350,7 @@
+     assert_ne!(old_id, id);
+     assert!(f.testwl.get_surface_data(id).is_some());
+ 
+-    f.satellite.map_window(win);
++    f.satellite.map_window(win, false);
+     f.associate_window(&comp, win, &surface.obj);
+     f.run();
+ 
+@@ -1445,6 +1446,95 @@
+ }
+ 
+ #[test]
++fn fullscreen_rapid_toggle() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let win = Window::new(1);
++    let (_, id) = f.create_toplevel(&comp, win);
++
++    for action in [SetState::Add, SetState::Add, SetState::Toggle] {
++        f.satellite.set_fullscreen(win, action);
++    }
++    assert!(!f.connection().window(win).fullscreen);
++    f.run();
++    assert!(!f.connection().window(win).fullscreen);
++    f.run();
++    assert!(f.connection().window(win).fullscreen);
++    f.run();
++    assert!(!f.connection().window(win).fullscreen);
++    assert!(
++        !f.testwl
++            .get_surface_data(id)
++            .unwrap()
++            .toplevel()
++            .states
++            .contains(&xdg_toplevel::State::Fullscreen)
++    );
++
++    for _ in 0..3 {
++        f.satellite.set_fullscreen(win, SetState::Toggle);
++    }
++    f.run();
++    f.run();
++    assert!(f.connection().window(win).fullscreen);
++}
++
++#[test]
++fn fullscreen_rejection_and_compositor_changes() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let win = Window::new(1);
++    let (_, id) = f.create_toplevel(&comp, win);
++    f.testwl.reject_fullscreen(true);
++    f.satellite.set_fullscreen(win, SetState::Add);
++    f.run();
++    f.run();
++    assert!(!f.connection().window(win).fullscreen);
++
++    // A rejected request must not poison the next toggle.
++    f.testwl.reject_fullscreen(false);
++    f.satellite.set_fullscreen(win, SetState::Toggle);
++    f.run();
++    f.run();
++    assert!(f.connection().window(win).fullscreen);
++
++    f.testwl.configure_toplevel(id, 100, 100, vec![]);
++    f.run();
++    assert!(!f.connection().window(win).fullscreen);
++    f.satellite.set_fullscreen(win, SetState::Toggle);
++    f.run();
++    f.run();
++    assert!(f.connection().window(win).fullscreen);
++}
++
++#[test]
++fn fullscreen_withdrawal_resets_pending_request() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let win = Window::new(1);
++    let (old, _) = f.create_toplevel(&comp, win);
++    f.satellite.set_fullscreen(win, SetState::Add);
++    f.run();
++    f.run();
++    assert!(f.connection().window(win).fullscreen);
++
++    f.satellite.set_fullscreen(win, SetState::Remove);
++    f.satellite.set_fullscreen(win, SetState::Toggle);
++    f.satellite.unmap_window(win);
++    assert!(!f.connection().window(win).fullscreen);
++    old.obj.destroy();
++    f.run();
++
++    let (buffer, surface) = comp.create_surface();
++    f.map_window(&comp, win, &surface.obj, &buffer);
++    let id = f.check_new_surface();
++    f.testwl.configure_toplevel(id, 100, 100, vec![]);
++    f.run();
++    f.run();
++    assert!(!f.connection().window(win).fullscreen);
++    f.satellite.set_fullscreen(win, SetState::Toggle);
++    f.run();
++    f.run();
++    assert!(f.connection().window(win).fullscreen);
++}
++#[test]
+ fn window_title_and_class() {
+     let (mut f, comp) = TestFixture::new_with_compositor();
+     let win = Window::new(1);
+@@ -1514,7 +1604,7 @@
+             accepts_input: false,
+         },
+     );
+-    f.satellite.map_window(win);
++    f.satellite.map_window(win, false);
+     f.associate_window(&comp, win, &surface.obj);
+     f.run();
+ 
+@@ -2317,7 +2407,7 @@
+         fullscreen: false,
+     };
+     f.new_window(popup, true, popup_data);
+-    f.satellite.map_window(popup);
++    f.satellite.map_window(popup, false);
+     f.reconfigure_window(popup, new_dims, true);
+     f.associate_window(&comp, popup, &surface);
+     f.run();
+@@ -2549,7 +2639,7 @@
+                 fullscreen: false,
+             },
+         );
+-        f.satellite.map_window(win);
++        f.satellite.map_window(win, false);
+         for &action in actions {
+             f.satellite.set_fullscreen(win, action);
+         }
+@@ -3200,7 +3290,7 @@
+         fullscreen: false,
+     };
+     f.new_window(window, false, data);
+-    f.satellite.map_window(window);
++    f.satellite.map_window(window, false);
+ 
+     let (_, surface) = comp.create_surface();
+     let xwl = TestObject::<XwaylandSurfaceV1>::from_request(
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -414,7 +414,13 @@
+                     unwrap_or_skip_bad_window_cont!(
+                         self.handle_window_properties(server_state, e.window())
+                     );
+-                    server_state.map_window(e.window());
++                    let states = unwrap_or_skip_bad_window_cont!(
++                        server_state.connection.net_wm_state(e.window())
++                    );
++                    server_state.map_window(
++                        e.window(),
++                        net_wm_state_atoms(&states).contains(&self.atoms.wm_fullscreen),
++                    );
+                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
+                         &x::ChangeProperty {
+                             mode: x::PropMode::Replace,
+@@ -590,13 +596,8 @@
+ 
+                 trace!("_NET_WM_STATE ({action:?}) props: {prop1:?} {prop2:?}");
+ 
+-                for prop in [prop1, prop2] {
+-                    match prop {
+-                        x if x == self.atoms.wm_fullscreen => {
+-                            server_state.set_fullscreen(e.window(), action);
+-                        }
+-                        _ => {}
+-                    }
++                if [prop1, prop2].contains(&self.atoms.wm_fullscreen) {
++                    server_state.set_fullscreen(e.window(), action);
+                 }
+             }
+             x if x == self.atoms.active_win => {
+@@ -1370,6 +1371,14 @@
+     primary_output: xcb::randr::Output,
+ }
+ 
++fn net_wm_state_atoms(reply: &x::GetPropertyReply) -> &[x::Atom] {
++    if reply.r#type() == x::ATOM_ATOM && reply.format() == 32 {
++        reply.value()
++    } else {
++        &[]
++    }
++}
++
+ impl RealConnection {
+     fn new(connection: Rc<xcb::Connection>, atoms: Atoms) -> Self {
+         Self {
+@@ -1420,6 +1429,19 @@
+         );
+     }
+ 
++    fn net_wm_state(&self, window: x::Window) -> XResult<x::GetPropertyReply> {
++        Ok(self
++            .connection
++            .wait_for_reply(self.connection.send_request(&x::GetProperty {
++                delete: false,
++                window,
++                property: self.atoms.net_wm_state,
++                r#type: x::ATOM_ATOM,
++                long_offset: 0,
++                long_length: u32::MAX,
++            }))?)
++    }
++
+     fn root_window(&self) -> x::Window {
+         self.connection.get_setup().roots().next().unwrap().root()
+     }
+@@ -1449,16 +1471,32 @@
+     }
+ 
+     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
++        // Manage just our atom, preserving unrelated EWMH states.
++        let reply = unwrap_or_skip_bad_window_ret!(self.net_wm_state(window));
++        let states = net_wm_state_atoms(&reply);
++        if states.contains(&self.atoms.wm_fullscreen) == fullscreen {
++            return;
++        }
++        let remaining;
+         let data = if fullscreen {
+             std::slice::from_ref(&self.atoms.wm_fullscreen)
+         } else {
+-            &[]
++            remaining = states
++                .iter()
++                .copied()
++                .filter(|atom| *atom != self.atoms.wm_fullscreen)
++                .collect::<Vec<_>>();
++            &remaining
+         };
+ 
+         if let Err(e) = self
+             .connection
+             .send_and_check_request(&x::ChangeProperty::<x::Atom> {
+-                mode: x::PropMode::Replace,
++                mode: if fullscreen && !states.is_empty() {
++                    x::PropMode::Append
++                } else {
++                    x::PropMode::Replace
++                },
+                 window,
+                 property: self.atoms.net_wm_state,
+                 r#type: x::ATOM_ATOM,
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -277,6 +277,7 @@
+     tablet: Option<ZwpTabletV2>,
+     tablet_tool: Option<ZwpTabletToolV2>,
+     configure_serial: u32,
++    reject_fullscreen: bool,
+     clipboard: Option<WlDataSource>,
+     primary: Option<ZwpPrimarySelectionSourceV1>,
+     data_device_man: Option<WlDataDeviceManager>,
+@@ -309,6 +310,7 @@
+             tablet: None,
+             tablet_tool: None,
+             configure_serial: 0,
++            reject_fullscreen: false,
+             clipboard: None,
+             primary: None,
+             primary_man: None,
+@@ -336,7 +338,7 @@
+         toplevel.states = states.clone();
+         let states: Vec<u8> = states
+             .into_iter()
+-            .map(|state| u32::from(state) as u8)
++            .flat_map(|state| u32::from(state).to_ne_bytes())
+             .collect();
+         toplevel.toplevel.configure(width, height, states);
+         toplevel.xdg.configure(last_serial);
+@@ -565,6 +567,10 @@
+         self.display.flush_clients().unwrap();
+     }
+ 
++    pub fn reject_fullscreen(&mut self, reject: bool) {
++        self.state.reject_fullscreen = reject;
++    }
++
+     pub fn get_surface_data(&self, surface_id: SurfaceId) -> Option<&SurfaceData> {
+         self.state.surfaces.get(&surface_id)
+     }
+@@ -1574,7 +1580,9 @@
+                 let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
+                     unreachable!();
+                 };
+-                toplevel.states.push(xdg_toplevel::State::Fullscreen);
++                if !state.reject_fullscreen {
++                    toplevel.states.push(xdg_toplevel::State::Fullscreen);
++                }
+                 let states = toplevel.states.clone();
+                 state.configure_toplevel(*surface_id, 100, 100, states);
+             }
+--- a/tests/integration.rs
++++ b/tests/integration.rs
+@@ -358,7 +358,8 @@
+         net_wm_window_opacity => b"_NET_WM_WINDOW_OPACITY",
+         wm_delete_window => b"WM_DELETE_WINDOW",
+         net_wm_state => b"_NET_WM_STATE",
+-        skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
++        fullscreen => b"_NET_WM_STATE_FULLSCREEN",
++        skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR" only_if_exists = false,
+         transient_for => b"WM_TRANSIENT_FOR",
+         clipboard => b"CLIPBOARD",
+         primary => b"PRIMARY",
+@@ -922,6 +923,44 @@
+ }
+ 
+ #[test]
++fn fullscreen_initial_hint_and_state_atoms() {
++    let mut f = Fixture::new();
++    let connection = Connection::new(&f.display);
++    let win = connection.new_window(connection.root, 0, 0, 80, 60, false);
++    let state = connection.atoms.net_wm_state;
++    let fullscreen = connection.atoms.fullscreen;
++    let other = connection.atoms.skip_taskbar;
++    let read_state = || {
++        connection.get_reply(&x::GetProperty {
++            delete: false,
++            window: win,
++            property: state,
++            r#type: x::ATOM_ATOM,
++            long_offset: 0,
++            long_length: 8,
++        })
++    };
++
++    connection.set_property(win, x::ATOM_ATOM, state, &[other, fullscreen]);
++    f.testwl.reject_fullscreen(true);
++    connection.map_window(win);
++    f.wait_and_dispatch();
++    assert_eq!(read_state().value::<x::Atom>(), &[other]);
++
++    f.testwl.reject_fullscreen(false);
++    connection.send_client_message(&x::ClientMessageEvent::new(
++        win,
++        state,
++        x::ClientMessageData::Data32([2, 0, fullscreen.resource_id(), 1, 0]),
++    ));
++    f.wait_and_dispatch();
++    assert_eq!(read_state().value::<x::Atom>(), &[other, fullscreen]);
++
++    connection.unmap_window(win);
++    f.wait_and_dispatch();
++    assert_eq!(read_state().value::<x::Atom>(), &[other]);
++}
++#[test]
+ fn input_focus() {
+     let mut f = Fixture::new();
+     let mut connection = Connection::new(&f.display);

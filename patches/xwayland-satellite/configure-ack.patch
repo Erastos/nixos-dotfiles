@@ -1,0 +1,111 @@
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -495,12 +495,7 @@
+                         list.push(x::ConfigWindow::Height(e.height().into()));
+                     }
+ 
+-                    unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
+-                        &x::ConfigureWindow {
+-                            window: e.window(),
+-                            value_list: &list,
+-                        }
+-                    ));
++                    unwrap_or_skip_bad_window_cont!(self.configure_or_ack(e.window(), &list));
+                 }
+                 xcb::Event::X(x::Event::ClientMessage(e)) => {
+                     self.handle_client_message(e, server_state);
+@@ -520,6 +515,50 @@
+         }
+     }
+ 
++    // Wine waits for ConfigureNotify before issuing its next geometry change.
++    // X sends none when the permitted changes leave geometry unchanged.
++    fn configure_or_ack(&self, window: x::Window, changes: &[x::ConfigWindow]) -> XResult<()> {
++        let conn = &self.connection;
++        // Query X rather than a potentially stale Wayland cache. Pipeline the
++        // query with the configure, consuming its reply even on window teardown.
++        let before = conn.send_request(&x::GetGeometry {
++            drawable: x::Drawable::Window(window),
++        });
++        let result = conn.send_and_check_request(&x::ConfigureWindow {
++            window,
++            value_list: changes,
++        });
++        let geometry = conn.wait_for_reply(before)?;
++        result?;
++        let changed = changes.iter().any(|change| match *change {
++            x::ConfigWindow::X(x) => x != i32::from(geometry.x()),
++            x::ConfigWindow::Y(y) => y != i32::from(geometry.y()),
++            x::ConfigWindow::Width(w) => w != u32::from(geometry.width()),
++            x::ConfigWindow::Height(h) => h != u32::from(geometry.height()),
++            _ => true,
++        });
++        if !changed {
++            let event = x::ConfigureNotifyEvent::new(
++                window,
++                window,
++                x::WINDOW_NONE,
++                geometry.x(),
++                geometry.y(),
++                geometry.width(),
++                geometry.height(),
++                geometry.border_width(),
++                false,
++            );
++            conn.send_and_check_request(&x::SendEvent {
++                propagate: false,
++                destination: x::SendEventDest::Window(window),
++                event_mask: x::EventMask::STRUCTURE_NOTIFY,
++                event: &event,
++            })?;
++        }
++        Ok(())
++    }
++
+     fn handle_client_message(
+         &self,
+         e: x::ClientMessageEvent,
+--- a/tests/integration.rs
++++ b/tests/integration.rs
+@@ -1025,6 +1025,41 @@
+ }
+ 
+ #[test]
++fn configure_ack_for_managed_toplevel() {
++    let mut f = Fixture::new();
++    let mut conn = Connection::new(&f.display);
++    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
++    f.map_as_toplevel(&mut conn, window);
++    conn.send_and_check_request(&x::ChangeWindowAttributes {
++        window,
++        value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
++    })
++    .unwrap();
++
++    // A refused move and a redundant resize must both complete. A real resize
++    // must not leave a duplicate event for the next request.
++    for (change, width) in [
++        (x::ConfigWindow::X(30), 80),
++        (x::ConfigWindow::Width(80), 80),
++        (x::ConfigWindow::Width(100), 100),
++        (x::ConfigWindow::Width(120), 120),
++        (x::ConfigWindow::Width(120), 120),
++    ] {
++        conn.send_and_check_request(&x::ConfigureWindow {
++            window,
++            value_list: &[change],
++        })
++        .unwrap();
++        let xcb::Event::X(x::Event::ConfigureNotify(event)) = conn.await_event() else {
++            panic!("expected ConfigureNotify");
++        };
++        assert_eq!(event.window(), window);
++        assert_eq!((event.x(), event.y()), (0, 0));
++        assert_eq!((event.width(), event.height()), (width, 60));
++    }
++}
++
++#[test]
+ fn quick_delete() {
+     let mut f = Fixture::new();
+     let connection = Connection::new(&f.display);

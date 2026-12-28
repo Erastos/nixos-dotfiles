@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="niri_satellite_geometry_v1">
+  <interface name="niri_satellite_manager_v1" version="1">
+    <description summary="private Xwayland placement bridge">
+      Only advertised on the dedicated connection to the compositor's Satellite.
+      A watch belongs to one toplevel role, not to the lifetime of its XID.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="watch">
+      <arg name="id" type="new_id" interface="niri_satellite_window_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="niri_satellite_window_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <event name="placement">
+      <description summary="atomic snapshot of committed client geometry">
+        Output origin is global logical. The main wl_surface origin (not the
+        decoration origin) is relative to that output in physical pixels.
+        Sizes describe the committed window geometry, including decorations;
+        they do not replace xdg-shell configure. Parent is a same-client
+        wl_surface protocol ID or zero. Flags: bit 0 visible, bit 1 fullscreen.
+      </description>
+      <arg name="output" type="string"/>
+      <arg name="output_x" type="int"/>
+      <arg name="output_y" type="int"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="logical_width" type="int"/>
+      <arg name="logical_height" type="int"/>
+      <arg name="pixel_width" type="int"/>
+      <arg name="pixel_height" type="int"/>
+      <arg name="scale_120" type="uint"/>
+      <arg name="parent" type="uint"/>
+      <arg name="flags" type="uint"/>
+    </event>
+    <event name="unavailable">
+      <description summary="no longer mapped to an output"/>
+    </event>
+  </interface>
+</protocol>

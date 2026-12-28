@@ -1,0 +1,606 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -14,13 +14,20 @@
+ use wayland_server::{Display, ListeningSocket};
+ use xcb::x;
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FocusMode {
++    Direct,
++    LocallyActive,
++    GloballyActive,
++    PopupOffer,
++}
++
+ pub trait XConnection: Sized + 'static {
+     type X11Selection: X11Selection;
+ 
+     fn set_window_dims(&mut self, window: x::Window, dims: PendingSurfaceState) -> bool;
+     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool);
+-    fn focus_window(&mut self, window: x::Window);
+-    fn send_take_focus(&mut self, window: x::Window);
++    fn focus_window(&mut self, window: x::Window, mode: FocusMode);
+     fn close_window(&mut self, window: x::Window);
+     fn unmap_window(&mut self, window: x::Window);
+     fn raise_to_top(&mut self, window: x::Window);
+@@ -259,6 +266,12 @@
+             continue;
+         }
+ 
++        // The checked WM_STATE write can leave the timestamp for WM_TAKE_FOCUS
++        // buffered in xcb with no readable fd to wake poll.
++        if server_state.connection.pending_take_focus.is_some() {
++            xstate.handle_events(&mut server_state);
++        }
++
+         match poll(&mut fds, None) {
+             Ok(_) => {
+                 if !fds[3].revents().is_empty() {
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -10,7 +10,7 @@
+ use crate::xstate::{
+     Decorations, MoveResizeDirection, WindowDims, WindowRole, WmHints, WmName, WmNormalHints,
+ };
+-use crate::{X11Selection, XConnection, timespec_from_millis};
++use crate::{FocusMode, X11Selection, XConnection, timespec_from_millis};
+ use clientside::MyWorld;
+ use decoration::{DecorationsData, DecorationsDataSatellite};
+ use hecs::Entity;
+@@ -579,12 +579,9 @@
+ }
+ impl<S: X11Selection> XConnection for NoConnection<S> {
+     type X11Selection = S;
+-    fn focus_window(&mut self, _: x::Window) {
++    fn focus_window(&mut self, _: x::Window, _: FocusMode) {
+         debug!("could not focus window without XWayland initialized");
+     }
+-    fn send_take_focus(&mut self, _: x::Window) {
+-        debug!("could not send take focus without XWayland initialized");
+-    }
+     fn close_window(&mut self, _: x::Window) {
+         debug!("could not close window without XWayland initialized");
+     }
+@@ -945,24 +942,18 @@
+                     "focusing (take_focus={has_take_focus:?}) {} {window:?}",
+                     if is_popup { "popup" } else { "window" }
+                 );
+-                if has_take_focus {
+-                    self.connection.send_take_focus(window);
+-                }
+-                if !has_take_focus
+-                    || (!is_popup
+-                        && self.windows.get(&window).is_some_and(|id| {
+-                            self.world
+-                                .get::<&WindowData>(*id)
+-                                .is_ok_and(|win| win.attrs.accepts_input)
+-                        }))
+-                {
+-                    self.connection.focus_window(window);
+-                }
++                let mode = if is_popup && has_take_focus {
++                    FocusMode::PopupOffer
++                } else {
++                    self.focus_mode(window)
++                };
++                self.connection.focus_window(window, mode);
+                 if !is_popup {
+                     self.last_focused_toplevel = Some(window);
+                 }
+             } else if self.unfocus {
+-                self.connection.focus_window(x::WINDOW_NONE);
++                self.connection
++                    .focus_window(x::WINDOW_NONE, FocusMode::Direct);
+             }
+             self.unfocus = false;
+         }
+@@ -1507,6 +1498,29 @@
+         }
+     }
+ 
++    pub(super) fn focus_mode(&self, window: x::Window) -> FocusMode {
++        let Some(win) = self
++            .windows
++            .get(&window)
++            .and_then(|id| self.world.get::<&WindowData>(*id).ok())
++        else {
++            return FocusMode::Direct;
++        };
++        match (win.attrs.has_take_focus, win.attrs.accepts_input) {
++            (false, _) => FocusMode::Direct,
++            (true, true) => FocusMode::LocallyActive,
++            (true, false) => FocusMode::GloballyActive,
++        }
++    }
++
++    pub(super) fn mapped_toplevel(&self, window: x::Window) -> bool {
++        self.windows.get(&window).is_some_and(|&id| {
++            matches!(
++                self.world.get::<&SurfaceRole>(id).as_deref(),
++                Ok(SurfaceRole::Toplevel(Some(_)))
++            )
++        })
++    }
+     /// Restore a popup's focus only while its toplevel still owns the keyboard.
+     pub fn focus_restore_target(&self) -> x::Window {
+         self.keyboard_owner
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -227,7 +227,8 @@
+     }
+ 
+     #[track_caller]
+-    fn focus_window(&mut self, window: Window) {
++    fn focus_window(&mut self, window: Window, mode: crate::FocusMode) {
++        use crate::FocusMode;
+         if window == x::WINDOW_NONE {
+             self.focused_window = None;
+             return;
+@@ -236,16 +237,12 @@
+             self.windows.contains_key(&window),
+             "Unknown window: {window:?}"
+         );
+-        self.focused_window = window.into();
+-    }
+-
+-    #[track_caller]
+-    fn send_take_focus(&mut self, window: x::Window) {
+-        assert!(
+-            self.windows.contains_key(&window),
+-            "Unknown window: {window:?}"
+-        );
+-        self.send_take_focus_window = window.into();
++        if matches!(mode, FocusMode::Direct | FocusMode::LocallyActive) {
++            self.focused_window = Some(window);
++        }
++        if mode != FocusMode::Direct {
++            self.send_take_focus_window = Some(window);
++        }
+     }
+ 
+     fn raise_to_top(&mut self, window: Window) {
+@@ -2541,7 +2538,20 @@
+     assert_eq!(f.connection().set_window_dims_counter, before);
+ 
+     // A real output move still applies. The placement flag may lag xdg-shell.
+-    watch.placement("WL-1".into(), -1000, -200, 8, 12, 100, 100, 100, 100, 120, 0, 1);
++    watch.placement(
++        "WL-1".into(),
++        -1000,
++        -200,
++        8,
++        12,
++        100,
++        100,
++        100,
++        100,
++        120,
++        0,
++        1,
++    );
+     f.testwl.dispatch();
+     f.run();
+     let moved = WindowDims { x: 0, y: 0, ..dims };
+@@ -2550,7 +2560,11 @@
+     f.run();
+     assert_eq!(
+         f.connection().window(win).dims,
+-        WindowDims { x: 8, y: 12, ..dims }
++        WindowDims {
++            x: 8,
++            y: 12,
++            ..dims
++        }
+     );
+     f.testwl
+         .configure_toplevel(top, 100, 100, vec![xdg_toplevel::State::Fullscreen]);
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -6,13 +6,13 @@
+ mod tests;
+ mod xresources;
+ 
+-use crate::XConnection;
++use crate::{FocusMode, XConnection};
+ use bitflags::bitflags;
+ use log::{debug, trace, warn};
+ use std::os::fd::BorrowedFd;
+ use std::rc::Rc;
+ use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+-use xcb::{Xid, XidNew, randr, x};
++use xcb::{Cookie, Xid, XidNew, randr, x};
+ use xcb_util_cursor::{Cursor, CursorContext};
+ 
+ // Sometimes we'll get events on windows that have already been destroyed
+@@ -492,15 +492,11 @@
+                         e.window(),
+                         net_wm_state_atoms(&states).contains(&self.atoms.wm_fullscreen),
+                     );
+-                    unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
+-                        &x::ChangeProperty {
+-                            mode: x::PropMode::Replace,
+-                            window: e.window(),
+-                            property: self.atoms.wm_state,
+-                            r#type: self.atoms.wm_state,
+-                            data: &[WmState::Normal as u32, x::Window::none().resource_id()],
+-                        }
+-                    ));
++                    unwrap_or_skip_bad_window_cont!(
++                        server_state
++                            .connection
++                            .set_wm_state(e.window(), WmState::Normal)
++                    );
+                 }
+                 xcb::Event::X(x::Event::ConfigureNotify(e)) => {
+                     server_state.reconfigure_window(e);
+@@ -508,6 +504,13 @@
+                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
+                     trace!("unmap event: {:?}", e.event());
+                     server_state.unmap_window(e.window());
++                    if server_state
++                        .connection
++                        .pending_take_focus
++                        .is_some_and(|(w, _)| w == e.window())
++                    {
++                        server_state.connection.pending_take_focus = None;
++                    }
+                     let active_win = self
+                         .connection
+                         .wait_for_reply(self.get_property_cookie(
+@@ -521,7 +524,8 @@
+                     let active_win: &[x::Window] = active_win.value();
+                     if active_win[0] == e.window() {
+                         let restore_to = server_state.focus_restore_target();
+-                        server_state.connection.focus_window(restore_to);
++                        let mode = server_state.focus_mode(restore_to);
++                        server_state.connection.focus_window(restore_to, mode);
+                     }
+ 
+                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
+@@ -531,15 +535,11 @@
+                         }
+                     ));
+ 
+-                    unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
+-                        &x::ChangeProperty {
+-                            mode: x::PropMode::Replace,
+-                            window: e.window(),
+-                            property: self.atoms.wm_state,
+-                            r#type: self.atoms.wm_state,
+-                            data: &[WmState::Withdrawn as u32, x::Window::none().resource_id()],
+-                        }
+-                    ));
++                    unwrap_or_skip_bad_window_cont!(
++                        server_state
++                            .connection
++                            .set_wm_state(e.window(), WmState::Withdrawn)
++                    );
+                 }
+                 xcb::Event::X(x::Event::DestroyNotify(e)) => {
+                     debug!("destroying window {:?}", e.window());
+@@ -671,6 +671,25 @@
+                     server_state.set_fullscreen(e.window(), action);
+                 }
+             }
++            x if x == self.atoms.wm_change_state => {
++                let x::ClientMessageData::Data32(data) = e.data() else {
++                    return;
++                };
++                if data[0] != WmState::Iconic as u32 || !server_state.mapped_toplevel(e.window()) {
++                    return;
++                }
++                // Wine iconifies exclusive fullscreen windows on focus loss.
++                // Keep the Wayland role alive so a keyboard enter can restore it.
++                // A late request must not minimize the current keyboard owner.
++                let state = if server_state.focus_restore_target() == e.window() {
++                    WmState::Normal
++                } else {
++                    WmState::Iconic
++                };
++                unwrap_or_skip_bad_window_ret!(
++                    server_state.connection.set_wm_state(e.window(), state)
++                );
++            }
+             x if x == self.atoms.active_win => {
+                 if let x::ClientMessageData::Data32(data) = e.data() {
+                     server_state.activate_window(e.window(), data[0] == 2);
+@@ -1002,6 +1021,13 @@
+         let window = event.window();
+ 
+         match event.atom() {
++            x if x == self.atoms.wm_state => {
++                let conn = &mut server_state.connection;
++                if conn.pending_take_focus == Some((window, event.sequence())) {
++                    conn.pending_take_focus = None;
++                    conn.send_take_focus(window, event.time());
++                }
++            }
+             x if x == x::ATOM_WM_NORMAL_HINTS => {
+                 let hints = unwrap_or_skip_bad_window_ret!(self.get_wm_size_hints(window)).unwrap();
+                 server_state.set_size_hints(window, hints);
+@@ -1049,6 +1075,7 @@
+         wm_transient_for => b"WM_TRANSIENT_FOR" only_if_exists = false,
+         client_leader => b"WM_CLIENT_LEADER" only_if_exists = false,
+         wm_state => b"WM_STATE" only_if_exists = false,
++        wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
+         wm_s0 => b"WM_S0" only_if_exists = false,
+         net_wm_cm_s0 => b"_NET_WM_CM_S0" only_if_exists = false,
+         wm_check => b"_NET_SUPPORTING_WM_CHECK" only_if_exists = false,
+@@ -1483,6 +1510,7 @@
+ pub struct RealConnection {
+     atoms: Atoms,
+     connection: Rc<xcb::Connection>,
++    pub(crate) pending_take_focus: Option<(x::Window, u16)>,
+ }
+ 
+ fn net_wm_state_atoms(reply: &x::GetPropertyReply) -> &[x::Atom] {
+@@ -1495,7 +1523,39 @@
+ 
+ impl RealConnection {
+     fn new(connection: Rc<xcb::Connection>, atoms: Atoms) -> Self {
+-        Self { atoms, connection }
++        Self {
++            atoms,
++            connection,
++            pending_take_focus: None,
++        }
++    }
++
++    fn set_wm_state(&self, window: x::Window, state: WmState) -> XResult<u16> {
++        let cookie = self.connection.send_request_checked(&x::ChangeProperty {
++            mode: x::PropMode::Replace,
++            window,
++            property: self.atoms.wm_state,
++            r#type: self.atoms.wm_state,
++            data: &[state as u32, 0],
++        });
++        let sequence = cookie.sequence() as u16;
++        self.connection.check_request(cookie)?;
++        Ok(sequence)
++    }
++
++    fn send_take_focus(&self, window: x::Window, time: u32) {
++        let data = [self.atoms.wm_take_focus.resource_id(), time, 0, 0, 0];
++        let event = x::ClientMessageEvent::new(
++            window,
++            self.atoms.wm_protocols,
++            x::ClientMessageData::Data32(data),
++        );
++        unwrap_or_skip_bad_window_ret!(self.connection.send_and_check_request(&x::SendEvent {
++            destination: x::SendEventDest::Window(window),
++            propagate: false,
++            event_mask: x::EventMask::empty(),
++            event: &event,
++        }));
+     }
+ 
+     fn net_wm_state(&self, window: x::Window) -> XResult<x::GetPropertyReply> {
+@@ -1576,16 +1636,33 @@
+         }
+     }
+ 
+-    fn focus_window(&mut self, window: x::Window) {
+-        trace!("{window:?}");
+-        if let Err(e) = self.connection.send_and_check_request(&x::SetInputFocus {
+-            focus: window,
+-            revert_to: x::InputFocus::None,
+-            time: x::CURRENT_TIME,
+-        }) {
+-            debug!("SetInputFocus failed ({window:?}: {e:?})");
++    fn focus_window(&mut self, window: x::Window, mode: FocusMode) {
++        self.pending_take_focus = None;
++        if window != x::WINDOW_NONE {
++            // Restore before offering focus: Wine ignores WM_TAKE_FOCUS while
++            // a WM_STATE change is pending. Its PropertyNotify supplies the
++            // server timestamp required by ICCCM, not CurrentTime or a seat serial.
++            let sequence =
++                unwrap_or_skip_bad_window_ret!(self.set_wm_state(window, WmState::Normal));
++            if mode != FocusMode::Direct {
++                self.pending_take_focus = Some((window, sequence));
++            }
++        }
++        if mode == FocusMode::PopupOffer {
+             return;
+         }
++        if matches!(mode, FocusMode::Direct | FocusMode::LocallyActive) {
++            if let Err(e) = self.connection.send_and_check_request(&x::SetInputFocus {
++                focus: window,
++                revert_to: x::InputFocus::None,
++                time: x::CURRENT_TIME,
++            }) {
++                debug!("SetInputFocus failed ({window:?}: {e:?})");
++                return;
++            }
++        }
++        // Globally active clients choose their own X focus target, but the WM
++        // still owns _NET_ACTIVE_WINDOW, including on keyboard leave.
+         if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+             mode: x::PropMode::Replace,
+             window: self.root_window(),
+@@ -1595,31 +1672,6 @@
+         }) {
+             debug!("ChangeProperty failed ({window:?}: {e:?})");
+         }
+-        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+-            mode: x::PropMode::Replace,
+-            window,
+-            property: self.atoms.wm_state,
+-            r#type: self.atoms.wm_state,
+-            data: &[WmState::Normal as u32, 0],
+-        }) {
+-            debug!("ChangeProperty failed ({window:?}: {e:?})");
+-        }
+-    }
+-
+-    fn send_take_focus(&mut self, window: x::Window) {
+-        let resource_id = self.atoms.wm_take_focus.resource_id();
+-        let data = [resource_id, x::CURRENT_TIME, 0, 0, 0];
+-        let event = &x::ClientMessageEvent::new(
+-            window,
+-            self.atoms.wm_protocols,
+-            x::ClientMessageData::Data32(data),
+-        );
+-        unwrap_or_skip_bad_window_ret!(self.connection.send_and_check_request(&x::SendEvent {
+-            destination: x::SendEventDest::Window(window),
+-            propagate: false,
+-            event_mask: x::EventMask::empty(),
+-            event,
+-        }));
+     }
+ 
+     fn close_window(&mut self, window: x::Window) {
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -641,6 +641,15 @@
+         self.state.get_focused()
+     }
+ 
++    pub fn press_key(&mut self, key: u32) {
++        let keyboard = &self.state.keyboard.as_ref().unwrap().keyboard;
++        let serial = self.state.configure_serial;
++        keyboard.key(serial, 1, key, wl_keyboard::KeyState::Pressed);
++        keyboard.key(serial + 1, 2, key, wl_keyboard::KeyState::Released);
++        self.state.configure_serial += 2;
++        self.display.flush_clients().unwrap();
++    }
++
+     #[track_caller]
+     pub fn configure_popup(&mut self, surface_id: SurfaceId) {
+         self.state.configure_popup(surface_id);
+--- a/tests/integration.rs
++++ b/tests/integration.rs
+@@ -367,6 +367,8 @@
+ xcb::atoms_struct! {
+     struct Atoms {
+         wm_protocols => b"WM_PROTOCOLS",
++        wm_take_focus => b"WM_TAKE_FOCUS",
++        wm_change_state => b"WM_CHANGE_STATE",
+         net_active_window => b"_NET_ACTIVE_WINDOW",
+         net_wm_window_opacity => b"_NET_WM_WINDOW_OPACITY",
+         wm_delete_window => b"WM_DELETE_WINDOW",
+@@ -975,6 +977,125 @@
+     assert_eq!(read_state().value::<x::Atom>(), &[other]);
+ }
+ #[test]
++fn fullscreen_global_focus_after_iconify() {
++    let mut f = Fixture::new();
++    let mut conn = Connection::new(&f.display);
++    let win = conn.new_window(conn.root, 0, 0, 100, 100, false);
++    let hints = conn.atoms.wm_hints;
++    let state = conn.atoms.wm_state;
++    let protocol = conn.atoms.wm_protocols;
++    let take = conn.atoms.wm_take_focus;
++    conn.set_property(win, hints, hints, &[1_u32, 0, 0, 0, 0, 0, 0, 0, 0]);
++    conn.set_property(win, x::ATOM_ATOM, protocol, &[take]);
++    let top = f.map_as_toplevel(&mut conn, win);
++    let accept = |conn: &mut Connection| {
++        let xcb::Event::X(x::Event::ClientMessage(event)) = conn.await_event() else {
++            panic!("expected WM_TAKE_FOCUS");
++        };
++        assert_eq!(event.window(), win);
++        assert_eq!(event.r#type(), protocol);
++        let x::ClientMessageData::Data32(data) = event.data() else {
++            unreachable!()
++        };
++        assert_eq!(data[0], take.resource_id());
++        assert_ne!(data[1], x::CURRENT_TIME);
++        let read = |window, property, ty| {
++            conn.get_reply(&x::GetProperty {
++                delete: false,
++                window,
++                property,
++                r#type: ty,
++                long_offset: 0,
++                long_length: 2,
++            })
++        };
++        assert_eq!(
++            read(win, state, state).value::<u32>(),
++            &[WmState::Normal as u32, 0]
++        );
++        assert_eq!(
++            read(conn.root, conn.atoms.net_active_window, x::ATOM_WINDOW).value::<x::Window>(),
++            &[win]
++        );
++        // A globally active client, not the WM, chooses the X input target.
++        assert_ne!(conn.get_reply(&x::GetInputFocus {}).focus(), win);
++        conn.send_and_check_request(&x::SetInputFocus {
++            focus: win,
++            revert_to: x::InputFocus::None,
++            time: data[1],
++        })
++        .unwrap();
++        assert_eq!(conn.get_reply(&x::GetInputFocus {}).focus(), win);
++    };
++    accept(&mut conn);
++    f.testwl
++        .configure_toplevel(top, 100, 100, vec![xdg_toplevel::State::Fullscreen]);
++    f.wait_and_dispatch();
++
++    let listen = |conn: &Connection, window, mask| {
++        conn.send_and_check_request(&x::ChangeWindowAttributes {
++            window,
++            value_list: &[x::Cw::EventMask(mask)],
++        })
++        .unwrap();
++    };
++    listen(&conn, conn.root, x::EventMask::PROPERTY_CHANGE);
++    f.testwl.unfocus_toplevel();
++    let xcb::Event::X(x::Event::PropertyNotify(left)) = conn.await_event() else {
++        panic!("expected keyboard leave");
++    };
++    assert_eq!(left.atom(), conn.atoms.net_active_window);
++    assert_eq!(conn.get_reply(&x::GetInputFocus {}).focus(), x::WINDOW_NONE);
++    listen(&conn, conn.root, x::EventMask::empty());
++    listen(&conn, win, x::EventMask::PROPERTY_CHANGE);
++    conn.send_client_message(&x::ClientMessageEvent::new(
++        win,
++        conn.atoms.wm_change_state,
++        x::ClientMessageData::Data32([WmState::Iconic as u32, 0, 0, 0, 0]),
++    ));
++    let xcb::Event::X(x::Event::PropertyNotify(iconic)) = conn.await_event() else {
++        panic!("expected WM_CHANGE_STATE acknowledgement");
++    };
++    assert_eq!(iconic.atom(), state);
++    assert_eq!(
++        conn.get_reply(&x::GetProperty {
++            delete: false,
++            window: win,
++            property: state,
++            r#type: state,
++            long_offset: 0,
++            long_length: 2,
++        })
++        .value::<u32>(),
++        &[WmState::Iconic as u32, 0]
++    );
++    listen(
++        &conn,
++        win,
++        x::EventMask::KEY_PRESS | x::EventMask::KEY_RELEASE,
++    );
++    f.testwl.focus_toplevel(top);
++    accept(&mut conn);
++    f.testwl.press_key(30);
++    for pressed in [true, false] {
++        loop {
++            match conn.await_event() {
++                // Xwayland announces its keyboard map on the first key.
++                xcb::Event::X(x::Event::MappingNotify(_)) => continue,
++                xcb::Event::X(x::Event::KeyPress(key)) if pressed => {
++                    assert_eq!((key.event(), key.detail()), (win, 38));
++                }
++                xcb::Event::X(x::Event::KeyRelease(key)) if !pressed => {
++                    assert_eq!((key.event(), key.detail()), (win, 38));
++                }
++                event => panic!("unexpected event after focus restore: {event:?}"),
++            }
++            break;
++        }
++    }
++}
++
++#[test]
+ fn input_focus() {
+     let mut f = Fixture::new();
+     let mut connection = Connection::new(&f.display);
