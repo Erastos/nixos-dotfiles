@@ -1,13 +1,13 @@
 final: prev: let
-  python = prev.python312.override {
-    self = prev.python312;
+  python = prev.python313.override {
+    self = prev.python313;
     packageOverrides = self: super: {
       # Keep unrelated test tooling in the stock Python 3.12 scope.
       aiohttp = super.aiohttp.override {
-        proxy-py = prev.python312.pkgs.proxy-py;
+        proxy-py = prev.python313.pkgs.proxy-py;
       };
       scikit-build-core = super.scikit-build-core.override {
-        pytest-subprocess = prev.python312.pkgs.pytest-subprocess;
+        pytest-subprocess = prev.python313.pkgs.pytest-subprocess;
       };
 
       # These two tests fail in the build's Python/OpenSSL environment:
