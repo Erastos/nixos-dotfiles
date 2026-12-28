@@ -24,6 +24,7 @@ in
         - cyberpunk-neon: Vibrant cyberpunk neon theme with pinks and cyans
         - enterprise-2000: Red Hat Bluecurve early-2000s corporate look (light)
         - enterprise-2000-dark: Enterprise 2000 with navy dark surfaces (Tango accents)
+        - midnight-prism: Plum-black background, warm ivory text and citrus accents
       '';
     };
 
