@@ -2,7 +2,7 @@
 
 let
   cfg = config.netscape.home.terminals;
-  terminalColors = config.colors // (config.colors.terminal or {});
+  inherit (config) terminalColors;
 in
 {
   options.netscape.home.terminals = {

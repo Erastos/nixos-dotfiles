@@ -6,15 +6,15 @@ let
   # Import all colorscheme definitions
   colorschemes = import ./colorschemes { inherit lib; };
 
-  # Get selected colorscheme
-  selectedScheme = colorschemes.${cfg.scheme};
+  schemeType = lib.types.enum (builtins.attrNames colorschemes);
+  terminalScheme = if cfg.terminalScheme == null then config.colors else colorschemes.${cfg.terminalScheme};
 in
 {
   options.netscape.home.colors = {
     enable = lib.mkEnableOption "color scheme configuration";
 
     scheme = lib.mkOption {
-      type = lib.types.enum [ "burgundy-red" "blue-matrix" "cyberpunk-neon" "enterprise-2000" "enterprise-2000-dark" ];
+      type = schemeType;
       default = "burgundy-red";
       description = ''
         Global colorscheme to use across all themed applications.
@@ -26,13 +26,26 @@ in
         - enterprise-2000-dark: Enterprise 2000 with navy dark surfaces (Tango accents)
       '';
     };
+
+    terminalScheme = lib.mkOption {
+      type = lib.types.nullOr schemeType;
+      default = null;
+      description = "Terminal colorscheme. When unset, follow the global colorscheme.";
+    };
   };
 
   # Expose selected colorscheme as config.colors
   options.colors = lib.mkOption {
     type = lib.types.attrs;
-    default = selectedScheme;
+    default = colorschemes.${cfg.scheme};
     description = "Currently active color scheme";
+  };
+
+  options.terminalColors = lib.mkOption {
+    type = lib.types.attrs;
+    readOnly = true;
+    default = terminalScheme // (terminalScheme.terminal or {});
+    description = "Terminal palette with the scheme's terminal overrides applied.";
   };
 
 }

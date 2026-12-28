@@ -2,8 +2,7 @@
 
 let
   cfg = config.netscape.home.wm;
-  colors = config.colors;
-  terminalColors = colors // (colors.terminal or {});
+  inherit (config) colors terminalColors;
   enterprise = cfg.niri.profile == "enterprise-2000";
 
   # Profile-dependent niri config fragments. Nix indented strings strip the
@@ -556,8 +555,8 @@ in
           mOutline = "#777777"; mShadow = "#000000";
           mHover = "#374b6e"; mOnHover = "#ffffff";
           terminal = {
-            background = "#1f2a3d"; foreground = "#ffffff";
-            cursor = "#ffffff"; cursorText = "#1f2a3d";
+            background = "#${terminalColors.background}"; foreground = "#${terminalColors.foreground}";
+            cursor = "#${terminalColors.cursor.cursor}"; cursorText = "#${terminalColors.cursor.text}";
             selectionBg = "#4464ac"; selectionFg = "#ffffff";
             normal = { black = "#${terminalColors.black}"; red = "#${terminalColors.red}"; green = "#${terminalColors.green}"; yellow = "#${terminalColors.yellow}"; blue = "#${terminalColors.blue}"; magenta = "#${terminalColors.magenta}"; cyan = "#${terminalColors.cyan}"; white = "#${terminalColors.white}"; };
             bright  = { black = "#${terminalColors.brightBlack}"; red = "#${terminalColors.brightRed}"; green = "#${terminalColors.brightGreen}"; yellow = "#${terminalColors.brightYellow}"; blue = "#${terminalColors.brightBlue}"; magenta = "#${terminalColors.brightMagenta}"; cyan = "#${terminalColors.brightCyan}"; white = "#${terminalColors.brightWhite}"; };
